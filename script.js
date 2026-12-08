@@ -1,6 +1,11 @@
-import { database } from './firebase-config.js';
+import { database, auth, firebaseConfig, toLoginEmail } from './firebase-config.js';
 import { ref, set, get, push, remove, update, onValue, onChildAdded, query, limitToLast } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-database.js";
- 
+import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-app.js";
+import {
+    getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged,
+    createUserWithEmailAndPassword, reauthenticateWithCredential, EmailAuthProvider
+} from "https://www.gstatic.com/firebasejs/9.6.1/firebase-auth.js";
+
 // --- FIREBASE DATABASE ---
 const db = {
     get: async (key) => {
@@ -22,7 +27,7 @@ const db = {
         });
     }
 };
- 
+
 // --- VARIABLES GLOBALES ---
 let currentUser = null;
 let members = [];
@@ -47,7 +52,7 @@ const DEFAULT_PRICES = {
     "couple": 900, "family3": 1300, "family4": 1600
 };
 let prices = { ...DEFAULT_PRICES };
- 
+
 // Mapa llave -> id del input en la pantalla de Configuracion de Precios
 const PRICE_INPUT_MAP = {
     "visit": "conf-visit", "weekly": "conf-weekly", "biweekly": "conf-biweekly",
@@ -55,7 +60,7 @@ const PRICE_INPUT_MAP = {
     "quarterly": "conf-quarterly", "semiannual": "conf-semiannual", "annual": "conf-annual",
     "couple": "conf-couple", "family3": "conf-family3", "family4": "conf-family4"
 };
- 
+
 // Refresca los inputs de la pantalla de precios con el objeto `prices` actual
 function syncPriceInputs() {
     for (const [key, id] of Object.entries(PRICE_INPUT_MAP)) {
@@ -63,7 +68,7 @@ function syncPriceInputs() {
         if (el && prices[key] !== undefined) el.value = prices[key];
     }
 }
- 
+
 // ===== ANTIGÜEDAD Y RACHAS (FLAMITA) =====
 // Clave de fecha local 'YYYY-MM-DD'
 function localDateKey(d) {
@@ -134,7 +139,7 @@ function tenureMonths(registeredAt) {
 function memberAttendanceKeys(code) {
     return visits.filter(v => String(v.code) === String(code) && v.status === 'success').map(v => localDateKey(v.date));
 }
- 
+
 // ===== LOGROS / INSIGNIAS =====
 // Catálogo de insignias. `test` recibe el objeto de logros del socio.
 const BADGES = [
@@ -145,7 +150,7 @@ const BADGES = [
     { key: 'weekend', name: 'Finde guerrero', req: '8 días de fin de semana',    icon: 'ti-barbell',        color: '#EF4B44', test: a => a.weekendDays >= 8 },
     { key: 'legend',  name: 'Leyenda Atlas',  req: '365 días seguidos',          icon: 'ti-crown',          color: '#D8AE4A', test: a => a.best >= 365 }
 ];
- 
+
 // Logros de UN socio (para la ficha). Devuelve métricas para evaluar insignias.
 function getMemberAchievements(code) {
     const now = new Date();
@@ -167,7 +172,7 @@ function getMemberAchievements(code) {
     const stk = computeStreak(keys);
     return { best: stk.best, current: stk.current, early, weekendDays: weekend.size, monthDays: month.size, totalVisits: keys.length };
 }
- 
+
 // Índice de logros de TODOS los socios (1 sola pasada por visitas). Para la sección y el dashboard.
 function buildAchievementsIndex() {
     const now = new Date();
@@ -192,7 +197,7 @@ function buildAchievementsIndex() {
         return { m, best: stk.best, current: stk.current, early: e.early, weekendDays: e.weekend.size, monthDays: e.month.size, totalDays: new Set(e.keys).size };
     });
 }
- 
+
 const PLAN_NAMES = {
     "visit": "Visita",
     "weekly": "Semanal",
@@ -206,7 +211,7 @@ const PLAN_NAMES = {
     "family3": "Fam. (3 Pers)",
     "family4": "Fam. (4 Pers)"
 };
- 
+
 // ===== CÓDIGOS DE SOCIO ÚNICOS =====
 // Junta todos los códigos que ya están ocupados: socios activos y socios en la papelera.
 // excludeId = id del socio que no se debe contar (útil al cambiarle el código a él mismo).
@@ -220,13 +225,13 @@ function codigosOcupados(excludeId) {
     });
     return ocupados;
 }
- 
+
 // ¿Cuántos socios (activos o en papelera) comparten este código?
 function socioConCodigoRepetido(m) {
     if (!m || !m.code) return false;
     return codigosOcupados(m.id).has(String(m.code).trim());
 }
- 
+
 // Genera un código de 5 cifras que no esté usado por nadie.
 // reservados = códigos ya asignados en este mismo registro (pareja/familia).
 function generarCodigoUnico(reservados, excludeId) {
@@ -238,7 +243,7 @@ function generarCodigoUnico(reservados, excludeId) {
     }
     throw new Error('No se pudo generar un código de socio único');
 }
- 
+
 // --- UI HELPERS ---
 function showToast(type, msg) {
     // Buscar el contenedor o crearlo si no existe
@@ -248,14 +253,14 @@ function showToast(type, msg) {
         box.id = 'toast-container';
         document.body.appendChild(box);
     }
- 
+
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
     const icon = type === 'success' ? 'fa-check-circle' : 'fa-exclamation-circle';
     
     toast.innerHTML = `<i class="fas ${icon}"></i> ${msg}`;
     box.appendChild(toast);
- 
+
     // Desvanecer y eliminar
     setTimeout(() => {
         toast.style.opacity = '0';
@@ -264,14 +269,14 @@ function showToast(type, msg) {
         setTimeout(() => toast.remove(), 500);
     }, 3000);
 }
- 
+
 function customConfirm(title, message) {
     return new Promise((resolve) => {
         const modal = document.getElementById('modal-confirm');
         document.getElementById('confirm-title').innerText = title;
         document.getElementById('confirm-message').innerText = message;
         modal.style.display = 'flex';
- 
+
         document.getElementById('confirm-ok').onclick = () => {
             modal.style.display = 'none';
             resolve(true);
@@ -282,7 +287,7 @@ function customConfirm(title, message) {
         };
     });
 }
- 
+
 function customPrompt(title, message, defaultValue = '', inputType = 'text') {
     return new Promise((resolve) => {
         const modal = document.getElementById('modal-prompt');
@@ -293,7 +298,7 @@ function customPrompt(title, message, defaultValue = '', inputType = 'text') {
         input.type = inputType;
         modal.style.display = 'flex';
         input.focus();
- 
+
         document.getElementById('prompt-ok').onclick = () => {
             modal.style.display = 'none';
             resolve(input.value);
@@ -304,8 +309,35 @@ function customPrompt(title, message, defaultValue = '', inputType = 'text') {
         };
     });
 }
- 
- 
+
+
+// ===== SEGURIDAD: confirmar acciones delicadas con la contraseña PROPIA =====
+// Antes había una contraseña fija escrita en el código. Ahora el admin confirma
+// con su propia contraseña de Firebase (la misma con la que entró).
+async function confirmAdminPassword(title, message) {
+    if (!currentUser || (currentUser.role !== 'admin' && currentUser.role !== 'dev')) {
+        showToast('error', 'Acceso denegado');
+        return false;
+    }
+    const password = await customPrompt(title, message + '\n\n(Escribe TU contraseña de administrador)', '', 'password');
+    if (password === null) return false; // canceló
+    try {
+        const cred = EmailAuthProvider.credential(auth.currentUser.email, password);
+        await reauthenticateWithCredential(auth.currentUser, cred);
+        return true;
+    } catch (e) {
+        showToast('error', 'Contraseña incorrecta. Acción cancelada.');
+        return false;
+    }
+}
+
+// Roles válidos para el panel (el rol "kiosk" solo sirve para kiosk.html)
+const PANEL_ROLES = ['admin', 'dev', 'staff'];
+
+// Una cuenta "nueva" es la que está guardada con su UID de Firebase como llave.
+// Las cuentas "antiguas" (las de antes, con contraseña guardada) ya no sirven para entrar.
+function isLegacyUser(u) { return !u || !u.uid || u.uid !== u.id; }
+
 // --- APLICACIÓN PRINCIPAL ---
 window.app = {
     logAction: function(type, description) {
@@ -317,34 +349,87 @@ window.app = {
         });
     },
     
-    // 1. SESIÓN
+    // 1. SESIÓN (Firebase Authentication)
     login: async function() {
         const u = document.getElementById('login-user').value.trim();
-        const p = document.getElementById('login-pass').value.trim();
+        const p = document.getElementById('login-pass').value;
         if (!u || !p) return showToast('error', 'Campos vacíos');
- 
-        // Hardcoded admin/dev users
-        if (u === 'admin' && p === 'AtlassCC') {
-            this.setSession({ name: 'Administrador', role: 'admin', username: 'admin' });
-            return;
-        }
-        if (u === 'MVD' && p === '270327') {
-            this.setSession({ name: 'Developer', role: 'dev', username: 'MVD' });
-            return;
-        }
- 
-        // Database users
-        const usersData = await db.get('users') || {};
-        const userId = Object.keys(usersData).find(key => usersData[key].username === u && usersData[key].password === p);
- 
-        if (userId) {
-            const foundUser = { id: userId, ...usersData[userId] };
-            this.setSession(foundUser);
-        } else {
-            showToast('error', 'Credenciales incorrectas');
+        try {
+            await signInWithEmailAndPassword(auth, toLoginEmail(u), p);
+            // onAuthStateChanged (al final del archivo) se encarga de abrir la sesión
+        } catch (e) {
+            console.warn('login', e && e.code);
+            if (e && e.code === 'auth/too-many-requests') {
+                showToast('error', 'Demasiados intentos. Espera unos minutos.');
+            } else if (e && e.code === 'auth/network-request-failed') {
+                showToast('error', 'Sin conexión a internet');
+            } else {
+                showToast('error', 'Usuario o contraseña incorrectos');
+            }
         }
     },
- 
+
+    // Se llama cuando Firebase confirma quién inició sesión
+    onSignedIn: async function(fbUser) {
+        if (currentUser) return; // ya hay sesión abierta
+        let profile = null;
+        try {
+            profile = await db.get(`users/${fbUser.uid}`);
+        } catch (e) {
+            profile = null;
+        }
+        if (profile && PANEL_ROLES.includes(profile.role)) {
+            this.setSession({ ...profile, id: fbUser.uid, uid: fbUser.uid, email: fbUser.email });
+            return;
+        }
+        if (profile && profile.role === 'kiosk') {
+            await signOut(auth);
+            return showToast('error', 'Esta cuenta es solo para el kiosco (kiosk.html)');
+        }
+        // Cuenta sin permisos: ¿es la primera vez (todavía no existe ningún admin)?
+        await this.showNoProfile(fbUser);
+    },
+
+    // Pantalla para una cuenta que existe en Firebase pero no tiene rol en la app.
+    // Si todavía no hay NINGÚN administrador nuevo (paso 1 de la migración),
+    // ofrece convertir esta cuenta en el primer administrador.
+    showNoProfile: async function(fbUser) {
+        let canBootstrap = false;
+        try {
+            const all = await db.get('users') || {};
+            const hayAdmin = Object.entries(all).some(([id, x]) =>
+                x && x.uid === id && (x.role === 'admin' || x.role === 'dev'));
+            canBootstrap = !hayAdmin;
+        } catch (e) {
+            canBootstrap = false; // las reglas ya están activas: no se puede
+        }
+        if (canBootstrap) {
+            const ok = await customConfirm('Primer administrador',
+                `No hay ningún administrador con el sistema nuevo todavía.\n\n` +
+                `¿Convertir la cuenta ${fbUser.email} en ADMINISTRADOR principal?\n\n` +
+                `Haz esto solo si eres el dueño del gimnasio.`);
+            if (ok) {
+                const nombre = await customPrompt('Tu nombre', 'Nombre que se mostrará en el sistema:', 'Administrador');
+                const profile = {
+                    uid: fbUser.uid, email: fbUser.email,
+                    name: (nombre || 'Administrador').trim() || 'Administrador',
+                    username: fbUser.email.split('@')[0],
+                    role: 'admin', createdAt: new Date().toISOString()
+                };
+                try {
+                    await db.set(`users/${fbUser.uid}`, profile);
+                    this.setSession({ ...profile, id: fbUser.uid });
+                    return;
+                } catch (e) {
+                    showToast('error', 'No se pudo guardar el perfil');
+                }
+            }
+        } else {
+            showToast('error', 'Esta cuenta no tiene permisos. Pide al administrador que te registre.');
+        }
+        await signOut(auth);
+    },
+
     setSession: function(user) {
         currentUser = user;
         document.getElementById('login-screen').style.display = 'none';
@@ -353,11 +438,11 @@ window.app = {
         document.getElementById('user-display-role').innerText = user.role.toUpperCase();
         const avatarEl = document.getElementById('user-avatar');
         if (avatarEl) avatarEl.innerText = String(user.name || 'U').trim().charAt(0).toUpperCase() || 'U';
- 
+
         const applyVisibility = (hiddenSections = []) => {
             // First, make all nav buttons visible
             document.querySelectorAll('.nav-btn').forEach(btn => btn.style.display = 'flex');
- 
+
             // Then, hide the ones in the hiddenSections array
             hiddenSections.forEach(sectionId => {
                 const navButton = document.querySelector(`.nav-btn[onclick="app.nav('${sectionId}')"]`);
@@ -365,7 +450,7 @@ window.app = {
                     navButton.style.display = 'none';
                 }
             });
- 
+
             // Special handling for menus: if all children are hidden, hide the menu
             const adminMenu = document.getElementById('admin-menu');
             if (adminMenu) {
@@ -375,7 +460,7 @@ window.app = {
                 }
             }
         };
- 
+
         // Set initial visibility based on role
         document.querySelectorAll('.admin-only').forEach(e => e.style.display = (user.role === 'admin' || user.role === 'dev') ? '' : 'none');
         const adminMenu = document.getElementById('admin-menu');
@@ -385,18 +470,25 @@ window.app = {
         
         // Apply section visibility from user profile
         applyVisibility(user.hiddenSections);
- 
+
         showToast('success', `Bienvenido, ${user.name}`);
         this.init();
- 
+        if (user.role === 'admin' || user.role === 'dev') this.cleanLegacyPasswords();
+
         // Listen for real-time updates if the user is from the database
         if (user.id) {
             db.onDataChange(`users/${user.id}`, (userData) => {
                 // Handle force logout
-                if (userData.forceLogout) {
-                    db.update(`users/${user.id}`, { forceLogout: false }); // Reset the flag
-                    alert('Your session has been terminated by a developer.');
+                if (!userData || !userData.role) {
+                    // Le quitaron la cuenta mientras estaba dentro
                     this.logout();
+                    return;
+                }
+                if (userData.forceLogout) {
+                    db.update(`users/${user.id}`, { forceLogout: false }).finally(() => {
+                        alert('Tu sesión fue cerrada por el administrador.');
+                        this.logout();
+                    });
                     return;
                 }
                 
@@ -406,13 +498,15 @@ window.app = {
             });
         }
     },
- 
-    logout: function() { location.reload(); },
- 
+
+    logout: function() {
+        signOut(auth).finally(() => location.reload());
+    },
+
     // 2. INICIALIZACIÓN
     init: function() {
         this.loadConfig();
- 
+
         // Real-time theme listener
         db.onDataChange('config/theme', (themeData) => {
             if (themeData && themeData.primaryColor) {
@@ -423,7 +517,7 @@ window.app = {
                 }
             }
         });
- 
+
         // Real-time GLOBAL BROADCAST listener
         db.onDataChange('config/broadcast', (data) => {
             const banner = document.getElementById('system-sys-banner');
@@ -456,19 +550,19 @@ window.app = {
             const renewModal = document.getElementById('modal-renew-pro');
             if (renewModal && renewModal.style.display === 'flex') this.updateRenewPrice();
         });
- 
+
         // Marcar "editando" cuando el admin toca un campo de precio (evita que una
         // actualización remota le borre lo que escribe antes de guardar)
         Object.values(PRICE_INPUT_MAP).forEach(id => {
             const el = document.getElementById(id);
             if (el) el.addEventListener('input', () => { pricesDirty = true; });
         });
- 
+
         // Foto del ranking de rachas (para las flechas subió/bajó)
         db.onDataChange('config/rankingSnapshot', (data) => {
             rankingSnapshot = (data && data.positions) ? data : { date: null, positions: {} };
         });
- 
+
         // Sello de última actualización de precios (quién y cuándo) — para auditar cambios
         db.onDataChange('config/pricesMeta', (meta) => {
             const el = document.getElementById('prices-meta');
@@ -479,7 +573,7 @@ window.app = {
                 el.innerText = 'Sin cambios registrados aún.';
             }
         });
- 
+
         // Hamburger Menu Logic
         const hamburger = document.getElementById('hamburger-menu');
         const sidebar = document.querySelector('.sidebar');
@@ -500,7 +594,7 @@ window.app = {
         db.onDataChange('members', (data) => {
             members = Object.entries(data).map(([id, value]) => ({ id, ...value }));
             this._dataReady = true; // Firebase ya respondió con los socios
-            this.autoPurgeOldInactive(); // borra automáticamente vencidos +3 meses (permanente)
+            this.autoPurgeOldInactive(); // borra para siempre vencidos +3 meses (menos los que deben fiados)
             this.renderMembers();
             this.calcStats();
             if (document.getElementById('view-logros')?.classList.contains('active')) this.renderLogros();
@@ -531,7 +625,7 @@ window.app = {
              // This is handled by the main listener above for the array
              // We need a specific listener for new additions to trigger the UI
         });
- 
+
         // Use onChildAdded for instant reaction
         // We need to ignore the initial batch
         const newVisitsQuery = query(visitsRef, limitToLast(1));
@@ -561,11 +655,13 @@ window.app = {
         });
         db.onDataChange('debts', (data) => {
             debts = Object.entries(data).map(([id, value]) => ({ id, ...value }));
+            this._debtsReady = true;
+            this.autoPurgeOldInactive(); // necesita los fiados cargados para no tocar a quien debe
             if (document.getElementById('view-debts')?.classList.contains('active')) this.renderDebts();
             const md = document.getElementById('modal-member-detail');
             if (md && md.style.display === 'flex' && selectedMemberId) this.renderMemberDebts(selectedMemberId);
         });
- 
+
         this.nav('dashboard');
         // Restore theme mode from localStorage
         const savedTheme = localStorage.getItem('atlas-theme-mode');
@@ -575,7 +671,7 @@ window.app = {
             if (btn) { btn.innerHTML = '<i class="fas fa-moon"></i><span>Modo oscuro</span>'; btn.title = 'Cambiar a Modo Oscuro'; }
         }
     },
- 
+
     nav: function(viewId) {
         window.scrollTo(0, 0);
         document.querySelectorAll('.view-section').forEach(s => s.classList.remove('active'));
@@ -584,7 +680,7 @@ window.app = {
         document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
         const navBtn = document.querySelector(`.nav-btn[onclick="app.nav('${viewId}')"]`);
         if (navBtn) navBtn.classList.add('active');
- 
+
         if(viewId === 'dashboard') this.calcStats();
         if(viewId === 'finances') this.loadFinances('default'); 
         if(viewId === 'admin') this.loadEmployees(); 
@@ -596,17 +692,17 @@ window.app = {
         if(viewId === 'logros') this.renderLogros();
         if(viewId === 'debts') this.renderDebts();
     },
- 
+
     // 2.5. ESTADÍSTICAS PRO
     statsPeriod: '6m',
- 
+
     setStatsPeriod: function(period, ev) {
         this.statsPeriod = period;
         document.querySelectorAll('.stats-period-btn').forEach(b => b.classList.remove('active'));
         if (period !== 'custom' && ev && ev.currentTarget) ev.currentTarget.classList.add('active');
         this.renderStats();
     },
- 
+
     getStatsRange: function() {
         const now = new Date();
         let end = new Date(); end.setHours(23, 59, 59, 999);
@@ -632,12 +728,12 @@ window.app = {
         else start = som(now.getFullYear(), now.getMonth() - 5);
         return { start, end };
     },
- 
+
     isExpenseType: function(t) {
         const s = String(t).toLowerCase();
         return s === 'gasto' || s === 'salida' || s === 'egreso';
     },
- 
+
     renderStats: function() {
         if (!app.charts) app.charts = {};
         if (typeof Chart === 'undefined') return;
@@ -657,16 +753,16 @@ window.app = {
         Chart.defaults.font.family = tok('--font', 'system-ui, sans-serif');
         Chart.defaults.font.size = 13;
         Chart.defaults.color = tickColor;
- 
+
         const { start, end } = this.getStatsRange();
         const lbl = document.getElementById('stats-range-label');
         if (lbl) lbl.innerText = `${start.toLocaleDateString()} — ${end.toLocaleDateString()}`;
         const inRange = (d) => { const t = new Date(d).getTime(); return t >= start.getTime() && t <= end.getTime(); };
- 
+
         const fVisits = visits.filter(v => v.date && inRange(v.date));
         const fFinances = finances.filter(f => f.date && inRange(f.date));
         const fMembersReg = members.filter(m => m.registeredAt && inRange(m.registeredAt));
- 
+
         // ---- KPIs del periodo ----
         let income = 0, expense = 0, cash = 0, card = 0, incomeCount = 0;
         let incInscr = 0, incRenov = 0, incTienda = 0, incOtros = 0;
@@ -693,7 +789,7 @@ window.app = {
         const visitsOk = fVisits.filter(v => v.status === 'success').length;
         const today = new Date();
         const activeNow = members.filter(m => (new Date(m.expiryDate) - today) >= 0).length;
- 
+
         const kpis = [
             { label: 'Ingresos', value: '$' + income.toLocaleString(), color: C.green, icon: 'fa-arrow-up' },
             { label: 'Gastos', value: '$' + expense.toLocaleString(), color: C.red, icon: 'fa-arrow-down' },
@@ -715,7 +811,7 @@ window.app = {
                     </div>
                 </div>`).join('');
         }
- 
+
         // ---- Agrupar por mes dentro del rango ----
         const monthKey = (d) => d.toLocaleString('es', { month: 'short' }) + ' ' + d.getFullYear();
         const months = {};
@@ -739,10 +835,10 @@ window.app = {
         });
         fMembersReg.forEach(mem => { ensure(new Date(mem.registeredAt)).regs++; });
         const mKeys = Object.keys(months).sort((a, b) => months[a].sortDate - months[b].sortDate);
- 
+
         // Guardar para exportar CSV
         this._statsCache = { start, end, income, expense, balance, cash, card, incInscr, incRenov, incTienda, incOtros, months, mKeys, visitsOk, newMembers: fMembersReg.length };
- 
+
         const baseScales = {
             x: { ticks: { color: tickColor }, grid: { color: gridColor } },
             y: { ticks: { color: tickColor }, grid: { color: gridColor }, beginAtZero: true }
@@ -752,7 +848,7 @@ window.app = {
             if (app.charts[id]) app.charts[id].destroy();
             app.charts[id] = new Chart(el, cfg);
         };
- 
+
         // 1. Afluencia horaria
         const visitHours = new Array(24).fill(0);
         fVisits.forEach(v => visitHours[new Date(v.date).getHours()]++);
@@ -761,7 +857,7 @@ window.app = {
             data: { labels: Array.from({ length: 24 }, (_, i) => `${i}:00`), datasets: [{ label: 'Visitas', data: visitHours, backgroundColor: alpha(C.red, 0.16), borderColor: C.red, borderWidth: 2, pointRadius: 0, fill: true, tension: 0.35 }] },
             options: { responsive: true, plugins: { legend: { labels: { color: legendColor } } }, scales: baseScales }
         });
- 
+
         // 2. Rendimiento mensual (ingresos vs gastos)
         mk('chart-finances', {
             type: 'bar',
@@ -771,7 +867,7 @@ window.app = {
             ] },
             options: { responsive: true, plugins: { legend: { labels: { color: legendColor } }, tooltip: { callbacks: { afterLabel: (ctx) => { if (ctx.dataset.label === 'Ingresos') { const m = months[mKeys[ctx.dataIndex]]; return ` (Efvo: $${m.cash.toLocaleString()} | Tarj: $${m.card.toLocaleString()})`; } return ''; } } } }, scales: baseScales }
         });
- 
+
         // 3. Distribución por plan (foto actual)
         const planCounts = {};
         members.forEach(m => { const n = PLAN_NAMES[m.plan] || m.plan || 'Sin Plan'; planCounts[n] = (planCounts[n] || 0) + 1; });
@@ -781,7 +877,7 @@ window.app = {
             data: { labels: Object.keys(planCounts), datasets: [{ data: Object.values(planCounts), backgroundColor: planColors, borderColor: surfaceColor, borderWidth: 2 }] },
             options: { responsive: true, aspectRatio: 1.5, cutout: '62%', plugins: { legend: { position: 'right', labels: { color: tickColor, padding: 10, boxWidth: 12, font: { size: 11 } } } } }
         });
- 
+
         // 4. Visitas por día de la semana
         const dayNames = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
         const dayVisits = new Array(7).fill(0);
@@ -792,35 +888,35 @@ window.app = {
             data: { labels: dayNames, datasets: [{ label: 'Visitas', data: dayVisits, backgroundColor: dayVisits.map(v => alpha(C.red, maxDay > 0 ? 0.3 + (v / maxDay) * 0.7 : 0.3)), borderRadius: 6 }] },
             options: { responsive: true, plugins: { legend: { display: false } }, scales: { x: { ticks: { color: tickColor }, grid: { display: false } }, y: baseScales.y } }
         });
- 
+
         // 5. Tendencia de nuevos socios
         mk('chart-reg-trend', {
             type: 'line',
             data: { labels: mKeys, datasets: [{ label: 'Nuevos Socios', data: mKeys.map(k => months[k].regs), borderColor: C.orange, backgroundColor: alpha(C.orange, 0.12), borderWidth: 2, fill: true, tension: 0.35, pointBackgroundColor: C.orange, pointRadius: 3 }] },
             options: { responsive: true, plugins: { legend: { labels: { color: legendColor } } }, scales: { x: baseScales.x, y: { ticks: { color: tickColor, stepSize: 1 }, grid: { color: gridColor }, beginAtZero: true } } }
         });
- 
+
         // 6. Tendencia de ingresos
         mk('chart-rev-trend', {
             type: 'line',
             data: { labels: mKeys, datasets: [{ label: 'Ingresos', data: mKeys.map(k => months[k].income), borderColor: C.green, backgroundColor: alpha(C.green, 0.12), borderWidth: 2, fill: true, tension: 0.35, pointBackgroundColor: C.green, pointRadius: 3 }] },
             options: { responsive: true, plugins: { legend: { labels: { color: legendColor } }, tooltip: { callbacks: { label: (ctx) => 'Ingresos: $' + ctx.parsed.y.toLocaleString() } } }, scales: { x: baseScales.x, y: { ticks: { color: tickColor, callback: v => '$' + v.toLocaleString() }, grid: { color: gridColor }, beginAtZero: true } } }
         });
- 
+
         // 7. NUEVA: Método de pago
         mk('chart-payment', {
             type: 'doughnut',
             data: { labels: ['Efectivo', 'Tarjeta'], datasets: [{ data: [cash, card], backgroundColor: [C.green, C.blue], borderColor: surfaceColor, borderWidth: 2 }] },
             options: { responsive: true, aspectRatio: 1.5, cutout: '62%', plugins: { legend: { position: 'right', labels: { color: tickColor, boxWidth: 12 } }, tooltip: { callbacks: { label: (ctx) => ` ${ctx.label}: $${ctx.parsed.toLocaleString()}` } } } }
         });
- 
+
         // 8. NUEVA: Ingresos por tipo
         mk('chart-income-type', {
             type: 'bar',
             data: { labels: ['Inscripción', 'Renovación', 'Tienda', 'Otros'], datasets: [{ label: 'Ingresos', data: [incInscr, incRenov, incTienda, incOtros], backgroundColor: [C.red, C.orange, C.green, C.purple], borderRadius: 6 }] },
             options: { responsive: true, plugins: { legend: { display: false }, tooltip: { callbacks: { label: (ctx) => '$' + ctx.parsed.y.toLocaleString() } } }, scales: { x: baseScales.x, y: { ticks: { color: tickColor, callback: v => '$' + v.toLocaleString() }, grid: { color: gridColor }, beginAtZero: true } } }
         });
- 
+
         // 9. NUEVA: Gastos por categoría
         const ecLabels = Object.keys(expenseByCat);
         const ecData = Object.values(expenseByCat);
@@ -830,7 +926,7 @@ window.app = {
             data: { labels: ecLabels.length ? ecLabels : ['Sin gastos'], datasets: [{ data: ecData.length ? ecData : [1], backgroundColor: ecLabels.length ? ecColors : [gridColor], borderColor: surfaceColor, borderWidth: 2 }] },
             options: { responsive: true, aspectRatio: 1.5, cutout: '62%', plugins: { legend: { position: 'right', labels: { color: tickColor, padding: 10, boxWidth: 12, font: { size: 11 } } }, tooltip: { callbacks: { label: (ctx) => ` ${ctx.label}: $${ctx.parsed.toLocaleString()}` } } } }
         });
- 
+
         // 10. NUEVA: Ingresos vs Gastos del periodo
         mk('chart-inc-exp', {
             type: 'bar',
@@ -838,7 +934,7 @@ window.app = {
             options: { responsive: true, plugins: { legend: { display: false }, tooltip: { callbacks: { label: (ctx) => '$' + ctx.parsed.y.toLocaleString() } } }, scales: { x: baseScales.x, y: { ticks: { color: tickColor, callback: v => '$' + v.toLocaleString() }, grid: { color: gridColor }, beginAtZero: true } } }
         });
     },
- 
+
     exportStatsCSV: function() {
         const c = this._statsCache;
         if (!c) { showToast('error', 'Primero abre las estadísticas'); return; }
@@ -869,7 +965,7 @@ window.app = {
         URL.revokeObjectURL(url);
         showToast('success', 'CSV exportado');
     },
- 
+
     // 3. DASHBOARD
     calcStats: function() {
         // Mientras Firebase no ha respondido, mostrar "cargando" en vez de ceros que asustan
@@ -890,7 +986,7 @@ window.app = {
         const startOfDay = new Date(); startOfDay.setHours(0,0,0,0);
         const todayVisits = visits.filter(v => new Date(v.date) >= startOfDay && v.status === 'success');
         document.getElementById('stat-visits').innerText = todayVisits.length;
- 
+
         let active=0, expiring=0, inactive=0;
         const bdays = [];
         members.forEach(m => {
@@ -918,7 +1014,7 @@ window.app = {
         const isHidden = inactiveEl.getAttribute('data-hidden') === 'true';
         inactiveEl.setAttribute('data-real-value', inactive);
         if (!isHidden) inactiveEl.innerText = inactive;
- 
+
         // === ADVANCED DASHBOARD METRICS (Admin/Dev Only) ===
         const metricsPanel = document.getElementById('dashboard-advanced-metrics');
         if (metricsPanel && currentUser && (currentUser.role === 'admin' || currentUser.role === 'dev')) {
@@ -928,11 +1024,11 @@ window.app = {
             const thisYear = now.getFullYear();
             const lastMonth = thisMonth === 0 ? 11 : thisMonth - 1;
             const lastMonthYear = thisMonth === 0 ? thisYear - 1 : thisYear;
- 
+
             let revenueThisMonth = 0, revenueLastMonth = 0, storeRevenueThisMonth = 0;
             let newMembersThisMonth = 0, newMembersLastMonth = 0;
             let cashThisMonth = 0, cardThisMonth = 0;
- 
+
             finances.forEach(f => {
                 const d = new Date(f.date);
                 const typeStr = String(f.type).toLowerCase();
@@ -952,29 +1048,29 @@ window.app = {
                     }
                 }
             });
- 
+
             members.forEach(m => {
                 if (!m.registeredAt) return;
                 const regDate = new Date(m.registeredAt);
                 if (regDate.getMonth() === thisMonth && regDate.getFullYear() === thisYear) newMembersThisMonth++;
                 if (regDate.getMonth() === lastMonth && regDate.getFullYear() === lastMonthYear) newMembersLastMonth++;
             });
- 
+
             const totalMembers = members.length;
             const retentionRate = totalMembers > 0 ? Math.round((active / totalMembers) * 100) : 0;
             const revenueChange = revenueLastMonth > 0
                 ? Math.round(((revenueThisMonth - revenueLastMonth) / revenueLastMonth) * 100)
                 : (revenueThisMonth > 0 ? 100 : 0);
- 
+
             const planCount = {};
             members.forEach(m => { if (m.plan) planCount[m.plan] = (planCount[m.plan] || 0) + 1; });
             let topPlan = '-', topPlanCount = 0;
             for (const [plan, count] of Object.entries(planCount)) {
                 if (count > topPlanCount) { topPlan = PLAN_NAMES[plan] || plan; topPlanCount = count; }
             }
- 
+
             const avgRevenue = active > 0 ? Math.round(revenueThisMonth / active) : 0;
- 
+
             const setEl = (id, val) => { const e = document.getElementById(id); if (e) e.innerText = val; };
             setEl('metric-revenue', '$' + revenueThisMonth.toLocaleString());
             setEl('metric-revenue-change', (revenueChange >= 0 ? '+' : '') + revenueChange + '%');
@@ -995,7 +1091,7 @@ window.app = {
             metricsPanel.style.display = 'none';
         }
     },
- 
+
     // 4. SOCIOS
     renderMembers: function(filter) {
         // Persistir el filtro actual para re-renders por búsqueda
@@ -1010,14 +1106,14 @@ window.app = {
         const today = new Date();
         let shownCount = 0;
         let rowsHtml = '';
- 
+
         members.forEach(m => {
             const exp = new Date(m.expiryDate);
             const diffTime = exp - today;
             const days = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
             
             let shouldShow = false;
- 
+
             if (filter === 'all') {
                 shouldShow = true;
             } else if (filter === 'active_only') {
@@ -1032,9 +1128,9 @@ window.app = {
                 startOfDay.setHours(0, 0, 0, 0);
                 shouldShow = visits.some(v => v.code === m.code && new Date(v.date) >= startOfDay);
             }
- 
+
             const matchesSearch = m.name.toLowerCase().includes(search) || m.code.includes(search);
- 
+
             if (shouldShow && matchesSearch) {
                 shownCount++;
                 let badge = "";
@@ -1045,7 +1141,7 @@ window.app = {
                 } else {
                     badge = `<span class="pill pill-dot pill-ok">Activo</span>`;
                 }
- 
+
                 rowsHtml += `
                     <tr class="row-link" onclick="app.openMemberDetail('${m.id}')">
                         <td class="t-code">${m.code}</td>
@@ -1062,7 +1158,7 @@ window.app = {
             }
         });
         tbody.innerHTML = rowsHtml;
- 
+
         // ESTADO VACÍO
         if (shownCount === 0) {
             tbody.innerHTML = `
@@ -1075,12 +1171,12 @@ window.app = {
                     </td>
                 </tr>`;
         }
- 
+
         // Chips de filtro y contador
         document.querySelectorAll('[data-member-filter]').forEach(b => b.classList.toggle('active', b.dataset.memberFilter === filter));
         const countEl = document.getElementById('members-count');
         if (countEl) countEl.innerText = `${shownCount} de ${members.length} socio${members.length === 1 ? '' : 's'}`;
- 
+
         const titleMap = { 
             'all': 'SOCIOS', 
             'active_only': 'SOCIOS ACTIVOS', 
@@ -1090,7 +1186,7 @@ window.app = {
         };
         const viewTitle = document.querySelector('#view-members h1');
         if(viewTitle) viewTitle.innerText = titleMap[filter] || 'SOCIOS';
- 
+
         // Mostrar/ocultar botón de eliminar inactivos
         const delInactiveBtn = document.getElementById('btn-delete-all-inactive');
         if (delInactiveBtn) {
@@ -1098,7 +1194,7 @@ window.app = {
             delInactiveBtn.style.display = (filter === 'inactive' && canDelete) ? 'inline-flex' : 'none';
         }
     },
- 
+
     // ===== TOGGLE INACTIVOS OCULTAR/MOSTRAR =====
     toggleInactiveCount: function() {
         const el = document.getElementById('stat-inactive');
@@ -1123,7 +1219,7 @@ window.app = {
             if (btn) { btn.innerHTML = '<i class="fas fa-eye"></i>'; btn.title = 'Mostrar número'; }
         }
     },
- 
+
     // ===== ELIMINAR TODOS LOS INACTIVOS =====
     deleteAllInactive: async function() {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
@@ -1132,8 +1228,7 @@ window.app = {
         if (inactiveMembers.length === 0) return showToast('error', 'No hay socios inactivos para eliminar');
         const confirmed = await customConfirm("Eliminar Todos los Inactivos", `¡ATENCIÓN! Esto moverá ${inactiveMembers.length} socio(s) inactivo(s) a la papelera. ¿Continuar?`);
         if (!confirmed) return;
-        const password = await customPrompt("Confirmar Eliminación Masiva", "Ingrese la contraseña de ADMINISTRADOR:", '', 'password');
-        if (password === 'AtlassCC') {
+        if (await confirmAdminPassword("Confirmar Eliminación Masiva", "Confirma para mover los socios inactivos a la papelera.")) {
             inactiveMembers.forEach(m => {
                 const memberData = { ...m, deletedAt: new Date().toISOString(), deletedBy: currentUser.username };
                 db.set(`trash/${m.id}`, memberData);
@@ -1141,11 +1236,9 @@ window.app = {
             });
             this.logAction('Eliminación Masiva Inactivos', `Se eliminaron ${inactiveMembers.length} socios inactivos.`);
             showToast('success', `${inactiveMembers.length} socios inactivos movidos a papelera`);
-        } else if (password !== null) {
-            showToast('error', 'Contraseña incorrecta. Acción cancelada.');
         }
     },
- 
+
     // ===== MODO LIGHT/DARK =====
     toggleThemeMode: function() {
         const body = document.body;
@@ -1162,8 +1255,8 @@ window.app = {
             this.renderStats();
         }
     },
- 
- 
+
+
     filterMembers: function(type) { 
         this.nav('members'); 
         const searchInput = document.getElementById('search-member');
@@ -1178,12 +1271,12 @@ window.app = {
         document.getElementById('reg-plan').value = 'monthly';
         this.handlePlanChange();
     },
- 
+
     handlePlanChange: function() {
         const plan = document.getElementById('reg-plan').value;
         const familyContainer = document.getElementById('family-size-container');
         let count = 1;
- 
+
         if (plan === 'couple') {
             count = 2;
         } else if (plan === 'family3') {
@@ -1197,7 +1290,7 @@ window.app = {
         this.renderRegisterForms(count);
         this.updateRegisterPrice();
     },
- 
+
     renderRegisterForms: function(count) {
         // Calculate count if not provided or if it's an event object
         if (typeof count !== 'number') {
@@ -1212,10 +1305,10 @@ window.app = {
                 count = 1;
             }
         }
- 
+
         const container = document.getElementById('reg-members-container');
         container.innerHTML = '';
- 
+
         for (let i = 1; i <= count; i++) {
             const isMain = i === 1;
             const title = count > 1 ? `Socio #${i} ${isMain ? '(Titular)' : ''}` : 'Datos del Socio';
@@ -1234,7 +1327,7 @@ window.app = {
         }
         this.updateRegisterPrice();
     },
- 
+
     updateRegisterPrice: function() {
         const plan = document.getElementById('reg-plan').value;
         let priceKey = plan;
@@ -1245,7 +1338,7 @@ window.app = {
             display.innerText = `$${price}`;
         }
     },
- 
+
     confirmRegister: function() {
         const plan = document.getElementById('reg-plan').value;
         const paymentMethod = document.querySelector('input[name="reg-payment-method"]:checked').value;
@@ -1254,11 +1347,11 @@ window.app = {
         if (plan === 'couple') count = 2;
         else if (plan === 'family3') count = 3;
         else if (plan === 'family4') count = 4;
- 
+
         const priceKey = plan;
         const price = prices[priceKey] || 0;
         const membersToRegister = [];
- 
+
         // Validation Loop
         for (let i = 1; i <= count; i++) {
             const name = document.getElementById(`reg-name-${i}`).value.trim().toUpperCase();
@@ -1275,7 +1368,7 @@ window.app = {
                 email: document.getElementById(`reg-email-${i}`).value
             });
         }
- 
+
         // Calculate Expiry
         const exp = new Date();
         const planLower = plan.toLowerCase();
@@ -1289,19 +1382,19 @@ window.app = {
         else if (planLower === 'semiannual') exp.setMonth(exp.getMonth() + 6);
         else if (planLower === 'annual') exp.setMonth(exp.getMonth() + 12);
         else exp.setMonth(exp.getMonth() + 1); // Default
- 
+
         const transactionId = new Date().getTime(); // Simple ID for grouping
         const groupId = transactionId; // Use transactionId as the initial group ID
         const registeredAt = new Date().toISOString();
         const expiryDate = exp.toISOString();
- 
+
         // Register Loop
         let mainMemberName = "";
         let mainMemberPhone = "";
         let mainMemberId = null;
         let mainMemberCode = "";
         let messagesToSend = [];
- 
+
         // Códigos únicos: se revisan contra todos los socios, la papelera
         // y los demás socios de este mismo registro (pareja/familia).
         const codigosDeEsteRegistro = new Set();
@@ -1315,7 +1408,7 @@ window.app = {
         } catch (e) {
             return showToast('error', 'No se pudo generar un código de socio único. Intenta de nuevo.');
         }
- 
+
         membersToRegister.forEach((m, index) => {
             const code = codigosNuevos[index];
             if (index === 0) {
@@ -1323,7 +1416,7 @@ window.app = {
                 mainMemberPhone = m.phone;
                 mainMemberCode = code;
             }
- 
+
             const newMember = {
                 ...m,
                 plan: plan, // Store the raw plan key
@@ -1334,10 +1427,10 @@ window.app = {
                 transactionId: transactionId,
                 groupId: groupId // Persist group link
             };
- 
+
             const _newRef = db.add("members", newMember);
             if (index === 0) mainMemberId = _newRef.id;
- 
+
             // Prepare Professional Welcome Message
             const planName = PLAN_NAMES[plan] || plan.toUpperCase();
             const startDateStr = new Date(registeredAt).toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' });
@@ -1365,7 +1458,7 @@ window.app = {
                 `*ATLAS GYM ― FORJA TU MEJOR VERSION*`;
             messagesToSend.push({ phone: m.phone, msg: msg, name: m.name, code: code });
         });
- 
+
         // Finance Log (Single Entry)
         const displayPlan = PLAN_NAMES[plan] || plan.toUpperCase();
         if (paymentMethod === 'Fiado') {
@@ -1377,7 +1470,7 @@ window.app = {
         
         showToast('success', 'Registro exitoso');
         this.closeModal('modal-register');
- 
+
         // WhatsApp FIRST — must open in direct user-click context (before print)
         // Browsers block window.open() inside setTimeout or after print dialogs
         // For family/couple plans, send at least to the first member (titular)
@@ -1386,10 +1479,10 @@ window.app = {
             const waUrl = `https://wa.me/${first.phone}?text=${encodeURIComponent(first.msg)}`;
             window.open(waUrl, '_blank');
         }
- 
+
         // Print receipt AFTER WhatsApp opens
         this.printReceipt(mainMemberName + (count > 1 ? ` (+${count-1})` : ''), price, `Membresía ${displayPlan}`);
- 
+
         // Auto-download member cards (no popup needed)
         messagesToSend.forEach((item, i) => {
             setTimeout(() => {
@@ -1397,7 +1490,7 @@ window.app = {
             }, i * 1500);
         });
     },
- 
+
     // Helper: Generate and auto-download a member card image (off-screen)
     autoDownloadMemberCard: function(name, code, expiryDate) {
         const tempCard = document.createElement('div');
@@ -1409,7 +1502,7 @@ window.app = {
             </div>
         `;
         document.body.appendChild(tempCard);
- 
+
         const cardEl = tempCard.querySelector('.member-card');
         if (typeof html2canvas !== 'undefined') {
             html2canvas(cardEl, { backgroundColor: null, scale: 2 }).then(canvas => {
@@ -1423,7 +1516,7 @@ window.app = {
             tempCard.remove();
         }
     },
- 
+
     // Contenido de la tarjeta de socio (vista previa y descarga como imagen)
     memberCardInner: function(name, code, expiryDate) {
         return `
@@ -1442,7 +1535,7 @@ window.app = {
             </div>
         `;
     },
- 
+
     openMemberDetail: function(id) {
         selectedMemberId = id;
         const m = members.find(x => String(x.id) === String(id));
@@ -1458,7 +1551,7 @@ window.app = {
         if (days < 0) statusPill = `<span class="pill pill-dot pill-danger">Membresía vencida</span>`;
         else if (days <= 5) statusPill = `<span class="pill pill-dot pill-warn">Vence en ${days} día${days === 1 ? '' : 's'}</span>`;
         else statusPill = `<span class="pill pill-dot pill-ok">Activa · ${days} días restantes</span>`;
- 
+
         // Buscar miembros del grupo
         let groupHtml = '';
         if (m.groupId) {
@@ -1481,7 +1574,7 @@ window.app = {
                 `;
             }
         }
- 
+
         // Aviso de código repetido + botón para asignar uno nuevo (solo admin/dev)
         const esAdmin = (currentUser.role === 'admin' || currentUser.role === 'dev');
         const repetido = socioConCodigoRepetido(m);
@@ -1504,7 +1597,7 @@ window.app = {
                 </button>` : '';
             codigoHtml = aviso + boton;
         }
- 
+
         document.getElementById('member-info-content').innerHTML = `
             <div class="md-head">
                 <div class="md-id">
@@ -1524,7 +1617,7 @@ window.app = {
             ${codigoHtml}
             ${groupHtml}
         `;
- 
+
         // Antigüedad, racha (flamita) e insignias
         const _loyaltyEl = document.getElementById('member-loyalty-content');
         if (_loyaltyEl) {
@@ -1542,17 +1635,17 @@ window.app = {
                 ${_chips}`;
         }
         this.renderMemberDebts(m.id);
- 
+
         document.getElementById('edit-name').value = m.name;
         document.getElementById('edit-phone').value = m.phone || '';
- 
+
         const allVisits = visits.filter(v => String(v.code) === String(m.code));
         const visitCount = allVisits.length;
         document.getElementById('visit-counter-badge').innerText = `${visitCount} visita${visitCount === 1 ? '' : 's'} en total`;
- 
+
         const listContainer = document.getElementById('member-visits-list');
         listContainer.innerHTML = '';
- 
+
         if(visitCount === 0) {
             listContainer.innerHTML = '<div class="visit-empty">No se registran visitas aún.</div>';
         } else {
@@ -1568,58 +1661,54 @@ window.app = {
                 `;
             }).join('');
         }
- 
+
         const inputs = modal.querySelectorAll('input');
         inputs.forEach(i => i.disabled = (currentUser.role !== 'admin' && currentUser.role !== 'dev'));
     },
- 
+
     deleteMember: async function() {
         if(currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
         
         const m = members.find(x => String(x.id) === String(selectedMemberId));
         let groupMembers = [];
-        let message = "Ingrese la contraseña de ADMINISTRADOR para eliminar este socio:";
+        let message = "Confirma para mover este socio a la papelera.";
         
         if (m.groupId) {
             groupMembers = members.filter(gm => gm.groupId === m.groupId);
             if (groupMembers.length > 1) {
-                message = `¡ATENCIÓN! Este socio es parte de un grupo de ${groupMembers.length} personas. Al eliminarlo, SE ELIMINARÁ TODO EL GRUPO.\n\nIngrese contraseña para confirmar:`;
+                message = `¡ATENCIÓN! Este socio es parte de un grupo de ${groupMembers.length} personas. Al eliminarlo, SE ELIMINARÁ TODO EL GRUPO.`;
             } else {
                 groupMembers = [m];
             }
         } else {
             groupMembers = [m];
         }
- 
-        const password = await customPrompt("Confirmar Eliminación", message, '', 'password');
-        
-        if(password === 'AtlassCC') {
+
+        if (await confirmAdminPassword("Confirmar Eliminación", message)) {
             groupMembers.forEach(gm => {
                 const memberData = { ...gm, deletedAt: new Date().toISOString(), deletedBy: currentUser.username };
                 db.set(`trash/${gm.id}`, memberData);
                 db.delete(`members/${gm.id}`);
             });
- 
+
             this.logAction('Eliminación Socio', `Se eliminó al socio ${m.name} y su grupo (${groupMembers.length} miembros).`);
             showToast('success', `Socio y grupo (${groupMembers.length}) movidos a la papelera`);
             this.closeModal('modal-member-detail');
-        } else if(password !== null) {
-            showToast('error', 'Contraseña incorrecta. Acción cancelada.');
         }
     },
- 
+
     showMemberCard: function() {
         const m = members.find(x => String(x.id) === String(selectedMemberId));
         document.getElementById('member-card-ui').innerHTML = this.memberCardInner(m.name, m.code, m.expiryDate);
         document.getElementById('modal-card').style.display = 'flex';
     },
- 
+
     openRenewModal: function() {
         const m = members.find(x => String(x.id) === String(selectedMemberId));
         let groupInfo = '';
         let isGroupRenewal = false;
         let groupMembers = [];
- 
+
         // Check if member is part of a group
         if (m.groupId) {
             groupMembers = members.filter(gm => gm.groupId === m.groupId);
@@ -1633,22 +1722,22 @@ window.app = {
                 `;
             }
         }
- 
+
         document.getElementById('renew-member-info').innerHTML = `
             ${groupInfo}
             <div class="rmi-name">${m.name} ${isGroupRenewal ? '<span class="pill pill-warn">+ grupo</span>' : ''}</div>
             <span class="rmi-meta">Código <span class="t-code">${m.code}</span> · Vencimiento actual: ${new Date(m.expiryDate).toLocaleDateString()}</span>
         `;
- 
+
         const modeToggle = document.getElementById('renew-mode-toggle');
         const picker = document.getElementById('renew-individual-picker');
         const pickerList = document.getElementById('renew-individual-list');
- 
+
         if (isGroupRenewal) {
             modeToggle.style.display = '';
             const groupRadio = document.querySelector('input[name="renew-mode"][value="group"]');
             if (groupRadio) groupRadio.checked = true;
- 
+
             pickerList.innerHTML = groupMembers.map(gm => `
                 <label class="renew-member-option">
                     <input type="radio" name="renew-individual-member" value="${gm.id}" ${String(gm.id) === String(m.id) ? 'checked' : ''}>
@@ -1663,7 +1752,7 @@ window.app = {
             picker.style.display = 'none';
             pickerList.innerHTML = '';
         }
- 
+
         // Store group state in the modal DOM for confirmRenewal to read
         const modalEl = document.getElementById('modal-renew-pro');
         modalEl.dataset.isGroup = isGroupRenewal;
@@ -1672,21 +1761,21 @@ window.app = {
         } else {
             delete modalEl.dataset.groupId;
         }
- 
+
         this.onRenewModeChange();
         modalEl.style.display = 'flex';
     },
- 
+
     onRenewModeChange: function() {
         const modalEl = document.getElementById('modal-renew-pro');
         const isGroup = modalEl.dataset.isGroup === 'true';
         const select = document.getElementById('renew-plan-select');
         const optGroups = select.querySelectorAll('optgroup');
         const picker = document.getElementById('renew-individual-picker');
- 
+
         const modeInput = document.querySelector('input[name="renew-mode"]:checked');
         const mode = isGroup ? (modeInput ? modeInput.value : 'group') : 'single';
- 
+
         if (mode === 'group') {
             picker.style.display = 'none';
             optGroups.forEach(og => {
@@ -1712,16 +1801,16 @@ window.app = {
             optGroups.forEach(og => og.style.display = '');
             select.value = 'monthly';
         }
- 
+
         this.updateRenewPrice();
     },
- 
+
     updateRenewPrice: function() {
         const p = document.getElementById('renew-plan-select').value;
         const display = document.getElementById('renew-price-display');
         display.innerText = `$${prices[p] || 0}`;
     },
- 
+
     confirmRenewal: function() {
         const plan = document.getElementById('renew-plan-select').value;
         const paymentMethod = document.querySelector('input[name="renew-payment-method"]:checked').value;
@@ -1731,7 +1820,7 @@ window.app = {
         const groupId = modalEl.dataset.groupId;
         const modeInput = document.querySelector('input[name="renew-mode"]:checked');
         const renewMode = isGroup ? (modeInput ? modeInput.value : 'group') : 'single';
- 
+
         // Determine which member is actually being renewed
         let primaryMember = m;
         if (renewMode === 'individual') {
@@ -1747,11 +1836,11 @@ window.app = {
                 return;
             }
         }
- 
+
         // Calculate New Expiry based on the primary member
         let d = new Date(primaryMember.expiryDate);
         if (d < new Date()) d = new Date();
- 
+
         const planLower = plan.toLowerCase();
         if (['visit'].includes(planLower)) d.setDate(d.getDate() + 1);
         else if (['weekly'].includes(planLower)) d.setDate(d.getDate() + 7);
@@ -1761,13 +1850,13 @@ window.app = {
         else if (planLower === 'semiannual') d.setMonth(d.getMonth() + 6);
         else if (planLower === 'annual') d.setMonth(d.getMonth() + 12);
         else d.setMonth(d.getMonth() + 1);
- 
+
         const newExpiryISO = d.toISOString();
         const price = prices[plan] || 0;
         const displayPlan = PLAN_NAMES[plan] || plan.toUpperCase();
         let renewDescription = `Renovación ${displayPlan}`;
         let renewUser = primaryMember.name;
- 
+
         if (renewMode === 'group' && isGroup && groupId) {
             // Bulk Update: renew all group members with the new group plan
             const groupMembers = members.filter(gm => String(gm.groupId) === String(groupId));
@@ -1795,22 +1884,22 @@ window.app = {
             // Single Update (member was never in a group)
             db.update(`members/${primaryMember.id}`, { expiryDate: newExpiryISO, plan: plan });
         }
- 
+
         if (paymentMethod === 'Fiado') {
             this.addDebt({ id: primaryMember.id, name: primaryMember.name, code: primaryMember.code }, `Renovación ${displayPlan}`, price, 'renovacion');
         } else {
             this.addFinanceLog('RENOVACION', price, `Socio: ${renewUser}`, paymentMethod);
         }
         this.logAction('Renovación', `Se renovó - ${renewDescription}. Pago: ${paymentMethod}.`);
- 
+
         showToast('success', 'Renovación exitosa');
         this.closeModal('modal-renew-pro');
         this.closeModal('modal-member-detail');
- 
+
         // WhatsApp Renewal Message — BEFORE print, in user-click context
         const newExpiryStr = new Date(newExpiryISO).toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' });
         const renewalMemberToNotify = primaryMember;
- 
+
         const renewMsg = `*ATLAS GYM*\n` +
             `━━━━━━━━━━━━━━━━━━━\n\n` +
             `¡Hola *${renewalMemberToNotify.name}*! \n\n` +
@@ -1830,22 +1919,22 @@ window.app = {
             `━━━━━━━━━━━━━━━━━━━\n\n` +
             `¡Nos vemos en el gym!\n` +
             `*ATLAS GYM ― FORJA TU MEJOR VERSION*`;
- 
+
         // Open WhatsApp BEFORE print — stays in user-gesture context
         if (renewalMemberToNotify.phone) {
             const waUrl = `https://wa.me/${renewalMemberToNotify.phone}?text=${encodeURIComponent(renewMsg)}`;
             window.open(waUrl, '_blank');
         }
- 
+
         // Print receipt AFTER WhatsApp opens
         this.printReceipt(renewUser, price, renewDescription);
     },
- 
+
     downloadMemberCard: function() {
         const cardElement = document.getElementById('member-card-ui');
         const member = members.find(x => String(x.id) === String(selectedMemberId));
         if (!cardElement || !member) return;
- 
+
         html2canvas(cardElement, {
             backgroundColor: null, // Transparent background
             scale: 2 // Higher resolution
@@ -1856,7 +1945,7 @@ window.app = {
             link.click();
         });
     },
- 
+
     saveMemberEdit: function() {
         if(currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
         const member = members.find(x => String(x.id) === String(selectedMemberId));
@@ -1869,18 +1958,18 @@ window.app = {
         this.logAction('Actualización Socio', `Se actualizaron los datos de ${member.name}.`);
         showToast('success', 'Datos actualizados');
     },
- 
+
     assignNewCode: async function() {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
         const member = members.find(x => String(x.id) === String(selectedMemberId));
         if (!member) return showToast('error', 'Socio no encontrado.');
- 
+
         const confirmed = await customConfirm(
             "Asignar código nuevo",
             `¿Cambiar el código ${member.code} de ${member.name} por uno nuevo? El código anterior dejará de funcionar para este socio en el kiosco.`
         );
         if (!confirmed) return;
- 
+
         let nuevo;
         try {
             nuevo = generarCodigoUnico(null, member.id);
@@ -1898,7 +1987,7 @@ window.app = {
         showToast('success', `Nuevo código de ${member.name}: ${nuevo}. Avísale al socio.`);
         this.openMemberDetail(member.id);
     },
- 
+
     detachFromGroup: async function() {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') {
             return showToast('error', 'Acceso denegado');
@@ -1911,7 +2000,7 @@ window.app = {
         if (siblings.length === 0) {
             return showToast('error', 'Este socio ya no tiene vínculos grupales');
         }
- 
+
         const confirmed = await customConfirm(
             'Independizar del grupo',
             `Se quitará a "${m.name}" del grupo pareja/familia. ` +
@@ -1919,16 +2008,9 @@ window.app = {
             `Los demás integrantes (${siblings.length}) seguirán vinculados entre sí.\n\n¿Continuar?`
         );
         if (!confirmed) return;
- 
-        const password = await customPrompt(
-            'Confirmar con contraseña',
-            'Ingrese la contraseña de ADMINISTRADOR para independizar a este socio:',
-            '', 'password'
-        );
-        if (password !== 'AtlassCC') {
-            return showToast('error', 'Contraseña incorrecta');
-        }
- 
+
+        if (!(await confirmAdminPassword('Confirmar con contraseña', 'Confirma para independizar a este socio.'))) return;
+
         // Only remove the groupId from THIS member; do not touch siblings or any expiry dates.
         db.update(`members/${m.id}`, { groupId: null });
         this.logAction(
@@ -1938,24 +2020,24 @@ window.app = {
         showToast('success', `${m.name.split(' ')[0]} ya es socio independiente`);
         this.closeModal('modal-member-detail');
     },
- 
+
     trashViewMode: 'members', // 'members' or 'finances'
- 
+
     setTrashView: function(mode) {
         this.trashViewMode = mode;
         
         // Update Buttons
         document.getElementById('btn-trash-members').className = mode === 'members' ? 'btn active' : 'btn btn-outline';
         document.getElementById('btn-trash-finances').className = mode === 'finances' ? 'btn active' : 'btn btn-outline';
- 
+
         this.renderTrash();
     },
- 
+
     renderTrash: function() {
         const tbody = document.getElementById('trash-table-body');
         const thead = document.querySelector('#view-trash table thead tr');
         tbody.innerHTML = '';
- 
+
         let filteredTrash = [];
         
         if (this.trashViewMode === 'members') {
@@ -1981,17 +2063,17 @@ window.app = {
                 <th style="text-align:right;">Acciones</th>
             `;
         }
- 
+
         if (filteredTrash.length === 0) {
             tbody.innerHTML = `<tr><td colspan="5" class="table-empty"><i class="fas fa-trash-can"></i><strong>La papelera está vacía</strong>No hay registros eliminados en esta categoría.</td></tr>`;
             return;
         }
- 
+
         const canPurge = currentUser && (currentUser.role === 'admin' || currentUser.role === 'dev');
         let rowsHtml = '';
         filteredTrash.forEach(item => {
             const deletedDate = item.deletedAt ? new Date(item.deletedAt).toLocaleDateString() : 'N/A';
- 
+
             if (this.trashViewMode === 'members') {
                 rowsHtml += `
                     <tr>
@@ -2035,17 +2117,17 @@ window.app = {
         });
         tbody.innerHTML = rowsHtml;
     },
- 
+
     restoreMember: async function(id) {
         const confirmed = await customConfirm("Restaurar Socio", "¿Seguro que quieres restaurar este socio?");
         if (!confirmed) return;
- 
+
         const memberToRestore = trash.find(m => m.id === id);
- 
+
         if (memberToRestore) {
             // Remove trash-specific metadata
             const { objectType, deletedAt, deletedBy, ...cleanMember } = memberToRestore;
- 
+
             // Si mientras estaba en la papelera alguien más recibió su código, darle uno nuevo
             let codigoCambiado = null;
             if (cleanMember.code && codigosOcupados(id).has(String(cleanMember.code).trim())) {
@@ -2058,10 +2140,10 @@ window.app = {
                     return showToast('error', 'No se pudo generar un código único para restaurar. Intenta de nuevo.');
                 }
             }
- 
+
             db.set(`members/${id}`, cleanMember);
             db.delete(`trash/${id}`);
- 
+
             this.logAction('Restauración Socio', `Se restauró al socio ${cleanMember.name} (${cleanMember.code}).` +
                 (codigoCambiado ? ` Su código ${codigoCambiado.anterior} ya estaba en uso, se le asignó ${codigoCambiado.nuevo}.` : ''));
             showToast('success', codigoCambiado
@@ -2071,13 +2153,16 @@ window.app = {
             showToast('error', 'No se pudo encontrar al socio en la papelera.');
         }
     },
- 
+
     purgeMember: async function(id) {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') {
             showToast('error', 'Acción no permitida.');
             return;
         }
- 
+
+        if (this.memberSaldo(id) > 0) {
+            return showToast('error', `No se puede borrar: debe $${this.memberSaldo(id).toLocaleString()} en fiados. Cóbralos primero.`);
+        }
         const confirmed = await customConfirm("Eliminación Permanente", "¡ATENCIÓN! Esta acción eliminará permanentemente al socio. ¿Estás seguro?");
         if (confirmed) {
             const memberToPurge = trash.find(m => m.id === id);
@@ -2087,13 +2172,13 @@ window.app = {
             showToast('success', 'Socio eliminado permanentemente.');
         }
     },
- 
+
     restoreFinance: async function(id) {
         const confirmed = await customConfirm("Restaurar Registro", "¿Seguro que quieres restaurar este registro financiero?");
         if (!confirmed) return;
- 
+
         const itemToRestore = trash.find(m => m.id === id);
- 
+
         if (itemToRestore) {
             const { objectType, deletedAt, deletedBy, ...cleanItem } = itemToRestore;
             db.set(`finances/${id}`, cleanItem);
@@ -2105,13 +2190,13 @@ window.app = {
             showToast('error', 'No se pudo encontrar el registro.');
         }
     },
- 
+
     purgeFinance: async function(id) {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') {
             showToast('error', 'Acción no permitida.');
             return;
         }
- 
+
         const confirmed = await customConfirm("Eliminación Permanente", "¡ATENCIÓN! Esta acción eliminará permanentemente el registro. ¿Estás seguro?");
         if (confirmed) {
             const itemToPurge = trash.find(m => m.id === id);
@@ -2147,7 +2232,7 @@ window.app = {
                 </div>`;
         }).join('') || `<div class="empty-block" style="grid-column:1/-1;">No hay productos que coincidan.</div>`;
     },
- 
+
     addToCart: function(id) {
         const p = products.find(x => String(x.id) === String(id));
         const inCart = cart.filter(item => item.id === id).length;
@@ -2155,7 +2240,7 @@ window.app = {
             cart.push({...p}); this.renderCart(); showToast('success', `Añadido: ${p.name}`);
         } else showToast('error', 'Límite de stock alcanzado');
     },
- 
+
     renderCart: function() {
         const container = document.getElementById('cart-items');
         const totalEl = document.getElementById('cart-total');
@@ -2180,22 +2265,22 @@ window.app = {
         }).join('');
         totalEl.innerText = total.toLocaleString();
     },
- 
+
     removeFromCart: function(id) {
         const idx = cart.findIndex(item => item.id === id);
         if(idx > -1) { cart.splice(idx, 1); this.renderCart(); }
     },
- 
+
     clearCart: function() { cart = []; this.renderCart(); },
- 
+
     checkout: function() {
         if(cart.length === 0) return showToast('error', 'Vacío');
         const paymentMethod = document.querySelector('input[name="store-payment-method"]:checked').value;
         const total = cart.reduce((sum, item) => sum + item.price, 0);
         const grouped = cart.reduce((acc, item) => { acc[item.id] = (acc[item.id] || 0) + 1; return acc; }, {});
- 
+
         if (paymentMethod === 'Fiado') { this.checkoutFiado(total, grouped); return; }
- 
+
         Object.keys(grouped).forEach(id => {
             const p = products.find(x => x.id === id);
             db.update(`products/${id}`, { stock: p.stock - grouped[id] });
@@ -2206,7 +2291,7 @@ window.app = {
         this.clearCart();
         showToast('success', 'Venta exitosa');
     },
- 
+
     openProductModal: function() { 
         document.getElementById('prod-name').value = '';
         document.getElementById('prod-price').value = '';
@@ -2233,7 +2318,7 @@ window.app = {
             showToast('success', 'Eliminado');
         }
     },
- 
+
     addStock: async function(id) {
         const qty = await customPrompt("Añadir Stock", "Cantidad a añadir:");
         if(qty && !isNaN(qty)) {
@@ -2245,7 +2330,7 @@ window.app = {
             }
         }
     },
- 
+
     // 6. FINANZAS
     loadFinances: function(mode = 'default') {
         const list = document.getElementById('finances-list');
@@ -2260,7 +2345,7 @@ window.app = {
             const firstDayOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
             const threeDaysAgo = new Date();
             threeDaysAgo.setDate(today.getDate() - 2);
- 
+
             startInput.valueAsDate = threeDaysAgo > firstDayOfMonth ? threeDaysAgo : firstDayOfMonth;
             endInput.valueAsDate = today;
             startInput.disabled = true; endInput.disabled = true;
@@ -2320,18 +2405,18 @@ window.app = {
             const sign = f.isExpense ? '− ' : '+ ';
             const badgeClass = f.isExpense ? 'gasto' : 'ingreso';
             const metodoDisplay = f.metodoPago || 'N/A';
- 
+
             html += `<tr><td class="t-nowrap">${f.dateObj.toLocaleDateString()}<small class="t-small">${f.dateObj.toLocaleTimeString()}</small></td><td><span class="badge-fin ${badgeClass}">${f.type}</span></td><td class="t-strong">${f.categoria ? `<span class="tag">${f.categoria}</span>` : ''}${f.desc}</td><td class="t-muted">${f.user}</td><td class="t-muted">${metodoDisplay}</td><td class="t-right t-money ${amountClass}">${sign}$${Number(f.amount).toLocaleString()}</td><td class="t-right">${(currentUser.role === 'admin' || currentUser.role === 'dev') ? `<button class="icon-action" onclick="app.delFin('${f.id}')" title="Mover a la papelera"><i class="fas fa-trash-can"></i></button>` : ''}</td></tr>`;
         });
         list.innerHTML = html || '<tr><td colspan="7" class="table-empty"><i class="fas fa-receipt"></i><strong>Sin movimientos</strong>No hay registros con estos filtros.</td></tr>';
- 
+
         document.getElementById('fin-total-income').innerHTML = `$${income.toLocaleString()}<span class="amount-sub">Efectivo $${cashTotal.toLocaleString()} · Tarjeta $${cardTotal.toLocaleString()}</span>`;
         document.getElementById('fin-total-expense').innerText = `$${expense.toLocaleString()}`;
         const balance = income - expense;
         const balEl = document.getElementById('fin-balance');
         if(balEl) { balEl.innerText = `$${balance.toLocaleString()}`; balEl.style.color = balance >= 0 ? 'var(--text)' : 'var(--danger)'; }
     },
- 
+
     addFinanceLog: function(type, amount, desc, metodoPago = 'N/A', categoria = null) {
         if(!amount || isNaN(amount)) return;
         const rec = { type, amount: Number(amount), desc, user: currentUser.username, date: new Date().toISOString(), metodoPago };
@@ -2339,7 +2424,7 @@ window.app = {
         db.add("finances", rec);
         if(document.getElementById('view-finances').classList.contains('active')) this.loadFinances();
     },
- 
+
     openExpenseModal: function() { document.getElementById('modal-expense').style.display = 'flex'; },
     saveExpense: function() {
         const desc = document.getElementById('exp-desc').value, amount = document.getElementById('exp-amount').value;
@@ -2370,26 +2455,26 @@ window.app = {
             }
         }
     },
- 
+
     // 7. IMPRESIÓN PROFESIONAL.
     printReport: function() {
         const startVal = document.getElementById('filter-start').value;
         const endVal = document.getElementById('filter-end').value;
         if (!startVal || !endVal) { showToast('error', 'Seleccione fechas'); return; }
- 
+
         const startDate = parseLocalDate(startVal); startDate.setHours(0,0,0,0);
         const endDate = parseLocalDate(endVal); endDate.setHours(23,59,59,999);
- 
+
         const filtered = finances.map(f => {
             const typeStr = String(f.type).toLowerCase();
             const isExpense = typeStr === 'gasto' || typeStr === 'salida' || typeStr === 'egreso';
             return { ...f, isExpense, dateObj: new Date(f.date) };
         }).filter(f => f.dateObj >= startDate && f.dateObj <= endDate)
           .sort((a,b) => b.dateObj - a.dateObj);
- 
+
         let income = 0, expense = 0, cashTotal = 0, cardTotal = 0;
         let inscripciones = 0, renovaciones = 0, ventasTienda = 0;
- 
+
         let rowsHTML = '';
         filtered.forEach(f => {
             const amt = Number(f.amount);
@@ -2402,14 +2487,14 @@ window.app = {
             if (t.includes('inscri') || t === 'registro') inscripciones++;
             else if (t.includes('renov')) renovaciones++;
             else if (t.includes('tienda') || t.includes('venta')) ventasTienda++;
- 
+
             let bc = 'rpt-badge ';
             if (t.includes('inscri') || t === 'registro') bc += 'rpt-badge-inscripcion';
             else if (t.includes('renov')) bc += 'rpt-badge-renovacion';
             else if (t.includes('tienda') || t.includes('venta')) bc += 'rpt-badge-tienda';
             else if (f.isExpense) bc += 'rpt-badge-gasto';
             else bc += 'rpt-badge-ingreso';
- 
+
             const ac = f.isExpense ? 'rpt-amount-negative' : 'rpt-amount-positive';
             const sign = f.isExpense ? '-' : '+';
             rowsHTML += '<tr>'
@@ -2422,10 +2507,10 @@ window.app = {
                 + '<td class="' + ac + '">' + sign + '$' + amt.toLocaleString() + '</td>'
                 + '</tr>';
         });
- 
+
         const balance = income - expense;
         const uniqueUsers = [...new Set(filtered.map(f => f.user))];
- 
+
         const printHTML = '<div class="atlas-report">'
             + '<header class="atlas-report-header">'
             + '<div class="atlas-report-header-left">'
@@ -2456,17 +2541,17 @@ window.app = {
             + '<span class="atlas-report-footer-note">' + filtered.length + ' registros procesados.</span>'
             + '<span>Atlas Gym - Sistema de Gestión</span>'
             + '</footer></div>';
- 
+
         document.getElementById('printable-area').innerHTML = printHTML;
         window.print();
     },
- 
- 
+
+
     printReceipt: function(cliente, monto, concepto) {
         const ticketHTML = `<div class="receipt-print"><img src="Logo/ATLAS.png" style="width:60px; filter:grayscale(100%); margin-bottom:10px;"><h3>ATLAS GYM</h3><p>Recibo Oficial</p><p>${new Date().toLocaleString()}</p><br><div style="text-align:left; border-top:1px dashed #000; padding-top:10px;"><p><strong>Socio:</strong> ${cliente}</p><p><strong>Concepto:</strong> ${concepto}</p></div><div class="receipt-total">TOTAL: $${monto}</div><p><small>Atiende: ${currentUser.username}</small></p><p style="margin-top:10px; font-size:0.8rem;">¡Entrena con fuerza!</p></div>`;
         document.getElementById('printable-area').innerHTML = ticketHTML; window.print(); 
     },
- 
+
     showAccessAlert: function(visit) {
         const overlay = document.getElementById('big-alert');
         const icon = document.getElementById('ba-icon');
@@ -2475,13 +2560,13 @@ window.app = {
         const reason = document.getElementById('ba-reason');
         
         if (!overlay) return;
- 
+
         // Reset classes
         overlay.classList.remove('alert-success', 'alert-error');
         reason.style.display = 'none';
- 
+
         name.innerText = visit.name;
- 
+
         if (visit.status === 'success') {
             overlay.classList.add('alert-success');
             icon.innerHTML = '<i class="fas fa-check"></i>';
@@ -2493,17 +2578,17 @@ window.app = {
             reason.innerText = visit.reason || 'Error Desconocido';
             reason.style.display = 'inline-block';
         }
- 
+
         // Show
         overlay.classList.add('visible');
- 
+
         // Auto hide after 4 seconds
         if (this.alertTimeout) clearTimeout(this.alertTimeout);
         this.alertTimeout = setTimeout(() => {
             overlay.classList.remove('visible');
         }, 4000);
     },
- 
+
     // 8. OTROS
     loadConfig: async function() {
         // Lectura inicial. El listener realtime de init() mantiene esto sincronizado,
@@ -2516,7 +2601,7 @@ window.app = {
         }
         syncPriceInputs();
     },
- 
+
     saveConfig: async function() {
         // Solo admin/dev pueden cambiar precios (evita cambios por staff)
         if (!currentUser || (currentUser.role !== 'admin' && currentUser.role !== 'dev')) {
@@ -2537,7 +2622,7 @@ window.app = {
             if (isNaN(num) || num < 0) { invalid++; continue; }
             newPrices[key] = num;
         }
- 
+
         try {
             await db.set('config/prices', newPrices);   // Firebase = fuente de verdad
             db.set('config/pricesMeta', { by: currentUser.username, at: new Date().toISOString() }); // sello: quién y cuándo
@@ -2554,7 +2639,7 @@ window.app = {
             showToast('error', 'No se pudo guardar. Revisa tu conexion.');
         }
     },
- 
+
     // Borra el service worker + caché y recarga (código 100% fresco en este equipo)
     forceUpdate: async function() {
         try {
@@ -2570,7 +2655,7 @@ window.app = {
         showToast('success', 'Actualizando… la app se recargará');
         setTimeout(() => location.reload(true), 700);
     },
- 
+
     // === RESPALDO: exportar toda la base de datos a un archivo JSON ===
     exportBackup: async function() {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') {
@@ -2592,61 +2677,74 @@ window.app = {
             showToast('error', 'No se pudo generar el respaldo');
         }
     },
- 
-    // === LIBERAR ESPACIO: eliminar socios con +3 meses vencidos (PERMANENTE) ===
-    purgeOldInactive: async function() {
-        if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
+
+    // === LIMPIEZA DE INACTIVOS: socios vencidos hace +3 meses (BORRADO PERMANENTE) ===
+    // Se borran para siempre, como antes. La única excepción: los socios que deben
+    // fiados pendientes NO se borran, para no dejar deudas sin dueño. En cuanto
+    // paguen, se borrarán en la siguiente limpieza.
+    oldInactiveCandidates: function() {
         const cutoff = new Date();
         cutoff.setMonth(cutoff.getMonth() - 3); // vencidos hace más de 3 meses
+        const conDeuda = new Set(debts.filter(d => d.status === 'pendiente').map(d => String(d.memberId)));
         const old = members.filter(m => m.expiryDate && new Date(m.expiryDate) < cutoff);
-        if (old.length === 0) return showToast('error', 'No hay socios con más de 3 meses de vencidos');
- 
+        const borrar = old.filter(m => !conDeuda.has(String(m.id)));
+        return { borrar, conDeuda: old.length - borrar.length };
+    },
+
+    deleteMembersForever: async function(list) {
+        const updates = {};
+        list.forEach(m => { updates[m.id] = null; });
+        await db.update('members', updates); // una sola operación
+    },
+
+    purgeOldInactive: async function() {
+        if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
+        const { borrar, conDeuda } = this.oldInactiveCandidates();
+        if (borrar.length === 0) {
+            return showToast('error', conDeuda ? `No hay socios para borrar (${conDeuda} tienen fiados pendientes)` : 'No hay socios con más de 3 meses de vencidos');
+        }
         const confirmed = await customConfirm(
             'Liberar espacio',
-            `Se eliminarán PERMANENTEMENTE ${old.length} socio(s) cuya membresía venció hace más de 3 meses. ` +
+            `Se eliminarán PERMANENTEMENTE ${borrar.length} socio(s) cuya membresía venció hace más de 3 meses. ` +
+            (conDeuda ? `${conDeuda} socio(s) con fiados pendientes NO se borran. ` : '') +
             `Esta acción NO se puede deshacer (no van a la papelera). ¿Continuar?`
         );
         if (!confirmed) return;
- 
-        const password = await customPrompt('Confirmar eliminación', 'Contraseña de ADMINISTRADOR:', '', 'password');
-        if (password !== 'AtlassCC') {
-            if (password !== null) showToast('error', 'Contraseña incorrecta');
-            return;
+        if (!(await confirmAdminPassword('Confirmar eliminación', 'Confirma el borrado permanente.'))) return;
+        try {
+            await this.deleteMembersForever(borrar);
+            this.logAction('Limpieza Inactivos', `Se eliminaron permanentemente ${borrar.length} socios con +3 meses de inactividad.`);
+            showToast('success', `${borrar.length} socios eliminados. Espacio liberado.`);
+        } catch (e) {
+            showToast('error', 'No se pudo completar la limpieza');
         }
- 
-        const updates = {};
-        old.forEach(m => { updates[m.id] = null; });
-        db.update('members', updates); // una sola operación
-        this.logAction('Limpieza Inactivos', `Se eliminaron permanentemente ${old.length} socios con +3 meses de inactividad.`);
-        showToast('success', `${old.length} socios eliminados. Espacio liberado.`);
     },
- 
-    // Limpieza AUTOMÁTICA: borra socios vencidos hace +3 meses al cargar (1 vez por sesión)
-    autoPurgeOldInactive: function() {
+
+    // Limpieza AUTOMÁTICA: borra PARA SIEMPRE los vencidos hace +3 meses al entrar
+    // un admin (1 vez por sesión). Espera a que carguen socios Y fiados.
+    autoPurgeOldInactive: async function() {
         if (this._autoCleanupDone) return;
-        if (!members.length) return;               // esperar a que carguen los datos
+        if (!members.length || !this._debtsReady) return; // esperar a que carguen los datos
         if (!currentUser || (currentUser.role !== 'admin' && currentUser.role !== 'dev')) return; // solo admin/dev
         this._autoCleanupDone = true;              // correr 1 sola vez por sesión
- 
-        const cutoff = new Date();
-        cutoff.setMonth(cutoff.getMonth() - 3);
-        const old = members.filter(m => m.expiryDate && new Date(m.expiryDate) < cutoff);
-        if (old.length === 0) return;
- 
+
+        const { borrar } = this.oldInactiveCandidates();
+        if (borrar.length === 0) return;
+
         // Salvaguarda: si se intentaría borrar a TODOS, es muy probable un error de fecha/reloj -> no borrar
-        if (old.length === members.length) {
+        if (borrar.length === members.length) {
             showToast('error', 'Limpieza automática cancelada (revisar fecha del equipo)');
             return;
         }
- 
-        // Borrado en UNA sola operación (evita ráfaga de re-renders que traba equipos con poca RAM)
-        const updates = {};
-        old.forEach(m => { updates[m.id] = null; });
-        db.update('members', updates);
-        this.logAction('Limpieza Automática', `Se eliminaron automáticamente ${old.length} socios con +3 meses de inactividad.`);
-        showToast('success', `${old.length} socios inactivos (+3 meses) eliminados automáticamente`);
+        try {
+            await this.deleteMembersForever(borrar);
+            this.logAction('Limpieza Automática', `Se eliminaron automáticamente ${borrar.length} socios con +3 meses de inactividad (sin fiados pendientes).`);
+            showToast('success', `${borrar.length} socios inactivos (+3 meses) eliminados automáticamente`);
+        } catch (e) {
+            console.warn('autoPurge', e);
+        }
     },
- 
+
     // ===== FIADOS / CUENTAS POR COBRAR =====
     addDebt: function(member, concept, amount, type) {
         if (!member || !member.id) { showToast('error', 'Socio inválido para fiado'); return; }
@@ -2657,12 +2755,12 @@ window.app = {
         });
         this.logAction('Fiado', `${member.name} fió: ${concept} ($${amount}).`);
     },
- 
+
     memberSaldo: function(memberId) {
         return debts.filter(d => String(d.memberId) === String(memberId) && d.status === 'pendiente')
                     .reduce((s, d) => s + (Number(d.amount) || 0), 0);
     },
- 
+
     payDebt: async function(id, metodoPago) {
         const d = debts.find(x => x.id === id);
         if (!d || d.status !== 'pendiente') return;
@@ -2673,7 +2771,7 @@ window.app = {
         this.logAction('Pago Fiado', `${d.memberName} pagó fiado: ${d.concept} ($${d.amount}). Pago: ${metodoPago}.`);
         showToast('success', 'Fiado cobrado');
     },
- 
+
     renderDebts: function() {
         const tbody = document.getElementById('debts-table-body');
         const totalEl = document.getElementById('debts-total');
@@ -2702,7 +2800,7 @@ window.app = {
                 </td>
             </tr>`).join('');
     },
- 
+
     renderMemberDebts: function(memberId) {
         const el = document.getElementById('member-debts-content');
         if (!el) return;
@@ -2726,7 +2824,7 @@ window.app = {
                     </div>`).join('')}
             </div>`;
     },
- 
+
     checkoutFiado: async function(total, grouped) {
         const code = await customPrompt('Fiar venta', 'Código del socio que se lleva los productos a cuenta:');
         if (!code) return;
@@ -2741,7 +2839,7 @@ window.app = {
         this.clearCart();
         showToast('success', `Fiado registrado a ${member.name}`);
     },
- 
+
     // === RANKING DE ANTIGÜEDAD / LEALTAD ===
     openLoyaltyRanking: function() {
         const modal = document.getElementById('modal-loyalty');
@@ -2749,31 +2847,31 @@ window.app = {
         modal.style.display = 'flex';
         this.renderLoyalty();
     },
- 
+
     renderLoyalty: function() {
         const minInput = document.getElementById('loyalty-min-months');
         const minMonths = minInput ? (Number(minInput.value) || 0) : 0;
         const tbody = document.getElementById('loyalty-table-body');
         const summary = document.getElementById('loyalty-summary');
         if (!tbody) return;
- 
+
         // Más antiguo primero (registeredAt ascendente)
         const ranked = members
             .filter(m => m.registeredAt && tenureMonths(m.registeredAt) >= minMonths)
             .sort((a, b) => new Date(a.registeredAt) - new Date(b.registeredAt));
- 
+
         if (summary) {
             const oldest = ranked[0];
             summary.innerHTML = oldest
                 ? `Más antiguo: <b>${oldest.name}</b> (${tenureText(oldest.registeredAt)}) · ${ranked.length} socio(s)`
                 : 'Sin socios en este filtro';
         }
- 
+
         if (ranked.length === 0) {
             tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Sin resultados</td></tr>';
             return;
         }
- 
+
         tbody.innerHTML = ranked.map((m, i) => {
             const stk = computeStreak(memberAttendanceKeys(m.code));
             const medal = i === 0 ? ' gold' : (i === 1 ? ' silver' : (i === 2 ? ' bronze' : ''));
@@ -2788,7 +2886,7 @@ window.app = {
                 </tr>`;
         }).join('');
     },
- 
+
     // Top 5 socios más antiguos para el Dashboard
     // Solo socios vigentes (activos y por vencer). Se excluyen los vencidos/inactivos.
     renderDashLoyalty: function() {
@@ -2815,7 +2913,7 @@ window.app = {
                 <span class="rk-val">${tenureText(m.registeredAt)}</span>
             </li>`).join('');
     },
- 
+
     // Mini ranking de constancia del mes para el Dashboard (top 5)
     renderDashConstancia: function() {
         const ul = document.getElementById('dash-constancia-list');
@@ -2837,11 +2935,11 @@ window.app = {
                 <span class="rk-val" title="Mejor racha (récord)">récord ${a.best}</span>
             </li>`).join('');
     },
- 
+
     // Sección completa de Logros: insignias + ranking de constancia del mes
     renderLogros: function() {
         const list = buildAchievementsIndex();
- 
+
         // Insignias (catálogo): se "encienden" si al menos un socio las tiene
         const badgesEl = document.getElementById('logros-badges');
         if (badgesEl) {
@@ -2858,15 +2956,15 @@ window.app = {
                     </div>`;
             }).join('');
         }
- 
+
         // Ranking por RACHA ACTIVA (permanente). Si pierdes la racha, bajas; otro sube.
         const titleEl = document.getElementById('logros-ranking-title');
         if (titleEl) titleEl.innerHTML = `<i class="ti ti-trophy"></i> Ranking de rachas`;
- 
+
         const fullRanking = list
             .filter(a => a.current >= 1)
             .sort((x, y) => y.current - x.current || y.best - x.best || y.totalDays - x.totalDays);
- 
+
         // Posiciones actuales y flechas vs la foto anterior (subió/bajó)
         const curPositions = {};
         fullRanking.forEach((a, i) => { curPositions[a.m.code] = i + 1; });
@@ -2878,7 +2976,7 @@ window.app = {
             if (pos > p) return `<span class="rk-arrow rk-down" title="Bajó ${pos - p} lugar(es)"><i class="fas fa-caret-down"></i></span>`;
             return '<span class="rk-arrow rk-same" title="Sin cambio"><i class="fas fa-minus"></i></span>';
         };
- 
+
         const ranking = fullRanking.slice(0, 10);
         const rkEl = document.getElementById('logros-ranking');
         if (rkEl) {
@@ -2899,7 +2997,7 @@ window.app = {
                         </div>`;
                 }).join('');
         }
- 
+
         // Actualizar la foto del ranking 1 vez al día (base de las flechas de mañana)
         const _todayKey = localDateKey(new Date());
         if (fullRanking.length && (!rankingSnapshot || rankingSnapshot.date !== _todayKey)) {
@@ -2907,7 +3005,7 @@ window.app = {
             db.set('config/rankingSnapshot', rankingSnapshot);
         }
     },
- 
+
     // Muestra QUIÉNES tienen una insignia (al hacer clic en ella)
     showBadgeMembers: function(key) {
         const b = BADGES.find(x => x.key === key);
@@ -2920,7 +3018,7 @@ window.app = {
             return `Mejor racha: ${a.best} días`;
         };
         const winners = buildAchievementsIndex().filter(a => b.test(a)).sort((x, y) => metric(y) - metric(x));
- 
+
         document.getElementById('badge-modal-title').innerHTML = `<i class="ti ${b.icon}" style="color:${b.color};"></i> ${b.name}`;
         document.getElementById('badge-modal-sub').innerHTML = `${b.req} · ${winners.length} socio${winners.length === 1 ? '' : 's'}`;
         const box = document.getElementById('badge-members-list');
@@ -2937,44 +3035,98 @@ window.app = {
         }
         document.getElementById('modal-badge-members').style.display = 'flex';
     },
- 
+
     loadEmployees: function() {
         const tbody = document.getElementById('employee-table-body'); if(!tbody) return;
-        tbody.innerHTML = '';
-        tbody.innerHTML = users.map(u => `<tr><td class="t-strong">${u.name}</td><td class="t-muted">${u.username} <span class="pill">${u.role}</span></td><td class="t-right"><button class="icon-action" onclick="app.delEmp('${u.id}')" title="Eliminar cuenta"><i class="fas fa-trash-can"></i></button></td></tr>`).join('')
-            || '<tr><td colspan="3" class="table-empty">Aún no hay cuentas de personal.</td></tr>';
+        const roleName = { admin: 'admin', dev: 'dev', staff: 'staff', kiosk: 'kiosco' };
+        tbody.innerHTML = users.map(u => {
+            const legacy = isLegacyUser(u);
+            const tag = legacy
+                ? '<span class="pill" title="Cuenta del sistema anterior. Ya no sirve para entrar: créala de nuevo y borra esta.">antigua</span>'
+                : `<span class="pill">${roleName[u.role] || u.role}</span>`;
+            const puedeBorrar = legacy || u.id !== currentUser.id; // no borrarse a sí mismo
+            return `<tr><td class="t-strong">${u.name || '—'}</td><td class="t-muted">${u.username || ''} ${tag}</td><td class="t-right">${puedeBorrar ? `<button class="icon-action" onclick="app.delEmp('${u.id}')" title="Eliminar cuenta"><i class="fas fa-trash-can"></i></button>` : ''}</td></tr>`;
+        }).join('') || '<tr><td colspan="3" class="table-empty">Aún no hay cuentas de personal.</td></tr>';
     },
- 
-    registerEmployee: function() {
-        const name = document.getElementById('emp-name').value, user = document.getElementById('emp-user').value, pass = document.getElementById('emp-pass').value, role = document.getElementById('emp-role').value;
-        if(!name || !user || !pass) return showToast('error', 'Faltan datos');
-        db.add("users", { name, username: user, password: pass, role });
-        this.logAction('Registro Empleado', `Se registró al empleado ${name} (${user}).`);
-        showToast('success', 'Registrado');
-    },
- 
-    delEmp: async function(id) {
-        const confirmed = await customConfirm("Eliminar Empleado", "¿Estás seguro de que quieres eliminar este empleado?");
-        if(confirmed) {
-            const userToDelete = users.find(u => u.id === id);
-            db.delete(`users/${id}`);
-            this.logAction('Eliminación Empleado', `Se eliminó al empleado ${userToDelete.name} (${userToDelete.username}).`);
-            showToast('success', 'Eliminado');
+
+    // Crea la cuenta en Firebase Authentication SIN cerrar la sesión del admin
+    // (se usa una segunda conexión solo para crear la cuenta).
+    registerEmployee: async function() {
+        if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
+        const name = document.getElementById('emp-name').value.trim();
+        const user = document.getElementById('emp-user').value.trim().toLowerCase();
+        const pass = document.getElementById('emp-pass').value;
+        const role = document.getElementById('emp-role').value;
+        if (!name || !user || !pass) return showToast('error', 'Faltan datos');
+        if (!/^[a-z0-9._-]{3,30}$/.test(user)) return showToast('error', 'Usuario: 3 a 30 letras o números, sin espacios ni acentos');
+        if (pass.length < 8) return showToast('error', 'La contraseña debe tener al menos 8 caracteres');
+        if (!['staff', 'admin', 'kiosk'].includes(role)) return showToast('error', 'Rol inválido');
+        if (users.some(u => !isLegacyUser(u) && u.username === user)) return showToast('error', 'Ese usuario ya existe');
+
+        const secondary = getApps().find(a => a.name === 'altas') || initializeApp(firebaseConfig, 'altas');
+        const secAuth = getAuth(secondary);
+        try {
+            const cred = await createUserWithEmailAndPassword(secAuth, toLoginEmail(user), pass);
+            const uid = cred.user.uid;
+            await signOut(secAuth);
+            await db.set(`users/${uid}`, {
+                uid, name, username: user, email: toLoginEmail(user), role,
+                createdAt: new Date().toISOString(), createdBy: currentUser.username
+            });
+            this.logAction('Registro Empleado', `Se registró la cuenta ${name} (${user}, ${role}).`);
+            showToast('success', 'Cuenta creada');
+            ['emp-name', 'emp-user', 'emp-pass'].forEach(id => { document.getElementById(id).value = ''; });
+        } catch (e) {
+            console.warn('registerEmployee', e && e.code);
+            if (e && e.code === 'auth/email-already-in-use') showToast('error', 'Ese usuario ya existe en Firebase. Usa otro nombre de usuario.');
+            else if (e && e.code === 'auth/weak-password') showToast('error', 'Contraseña muy débil');
+            else showToast('error', 'No se pudo crear la cuenta');
         }
     },
- 
+
+    delEmp: async function(id) {
+        if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
+        const userToDelete = users.find(u => u.id === id);
+        if (!userToDelete) return;
+        if (id === currentUser.id) return showToast('error', 'No puedes eliminar tu propia cuenta');
+        const confirmed = await customConfirm("Eliminar Empleado", `¿Quitar el acceso de ${userToDelete.name || userToDelete.username}? Ya no podrá entrar al sistema.`);
+        if (confirmed) {
+            await db.delete(`users/${id}`);
+            this.logAction('Eliminación Empleado', `Se eliminó la cuenta ${userToDelete.name} (${userToDelete.username}).`);
+            showToast('success', 'Acceso eliminado');
+        }
+    },
+
+    // Borra las contraseñas guardadas SIN CIFRAR del sistema anterior.
+    // (Las cuentas antiguas ya no sirven para entrar; solo se conserva el nombre.)
+    cleanLegacyPasswords: async function() {
+        try {
+            const all = await db.get('users') || {};
+            const updates = {};
+            Object.entries(all).forEach(([id, u]) => {
+                if (u && Object.prototype.hasOwnProperty.call(u, 'password')) updates[`users/${id}/password`] = null;
+            });
+            if (Object.keys(updates).length) {
+                await update(ref(database), updates);
+                this.logAction('Seguridad', `Se borraron ${Object.keys(updates).length} contraseñas antiguas guardadas sin cifrar.`);
+            }
+        } catch (e) {
+            console.warn('cleanLegacyPasswords', e);
+        }
+    },
+
     renderHistory: function() {
         const tbody = document.getElementById('history-table-body');
         if (!tbody) return;
- 
+
         const sortedHistory = [...history].sort((a, b) => new Date(b.date) - new Date(a.date));
         let html = '';
- 
+
         if (sortedHistory.length === 0) {
             tbody.innerHTML = '<tr><td colspan="4" class="table-empty"><i class="fas fa-clock-rotate-left"></i><strong>Sin actividad</strong>No hay acciones registradas.</td></tr>';
             return;
         }
- 
+
         sortedHistory.forEach(h => {
             const dateObj = new Date(h.date);
             html += `
@@ -2986,27 +3138,24 @@ window.app = {
                 </tr>
             `;
         });
- 
+
         tbody.innerHTML = html;
     },
- 
+
     clearHistory: async function() {
         if (currentUser.role !== 'admin' && currentUser.role !== 'dev') return showToast('error', 'Acceso denegado');
         const confirmed = await customConfirm("Limpiar Historial", "¡ATENCIÓN! Esta acción eliminará permanentemente todo el historial de acciones. ¿Estás seguro?");
         if (confirmed) {
-            const password = await customPrompt("Confirmar Acción", "Ingrese la contraseña de ADMINISTRADOR para continuar:", '', 'password');
-            if (password === 'AtlassCC') {
-                db.delete('history');
+            if (await confirmAdminPassword("Confirmar Acción", "Confirma para borrar todo el historial.")) {
+                await db.delete('history');
                 this.logAction('Limpieza Historial', 'Se ha limpiado todo el historial de acciones.');
                 showToast('success', 'Historial eliminado exitosamente.');
-            } else if (password !== null) {
-                showToast('error', 'Contraseña incorrecta. Acción cancelada.');
             }
         }
     },
- 
+
     closeModal: function(id) { document.getElementById(id).style.display = 'none'; },
- 
+
     dev: {
         broadcast: function() {
             const msg = document.getElementById('dev-broadcast-msg').value.trim();
@@ -3030,7 +3179,7 @@ window.app = {
         loadUsers: function() {
             const forceLogoutSelect = document.getElementById('dev-user-list');
             const hideSectionsSelect = document.getElementById('dev-hide-user-list');
- 
+
             if (forceLogoutSelect) {
                 forceLogoutSelect.innerHTML = '<option value="">Select a user...</option>';
                 users.forEach(u => {
@@ -3042,12 +3191,12 @@ window.app = {
                     }
                 });
             }
- 
+
             if (hideSectionsSelect) {
                 hideSectionsSelect.innerHTML = '<option value="">Select a user...</option>';
                 users.forEach(u => {
-                    // MVD user cannot be edited
-                    if (u.username !== 'MVD') {
+                    // Las cuentas de desarrollador no se editan aquí
+                    if (u.role !== 'dev') {
                         const option = document.createElement('option');
                         option.value = u.id;
                         option.textContent = `${u.name} (${u.username})`;
@@ -3061,9 +3210,9 @@ window.app = {
             const checklist = document.getElementById('dev-sections-checklist');
             if (!checklist) return;
             checklist.innerHTML = ''; // Clear previous checkboxes
- 
+
             if (!userId) return; // Do nothing if no user is selected
- 
+
             const user = users.find(u => u.id === userId);
             const hiddenSections = user.hiddenSections || [];
             
@@ -3086,7 +3235,7 @@ window.app = {
                 showToast('error', 'Please select a user.');
                 return;
             }
- 
+
             const checklist = document.getElementById('dev-sections-checklist');
             const checkboxes = checklist.querySelectorAll('input[type="checkbox"]');
             const hiddenSections = [];
@@ -3095,7 +3244,7 @@ window.app = {
                     hiddenSections.push(cb.value);
                 }
             });
- 
+
             const user = users.find(u => u.id === userId);
             await db.update(`users/${userId}`, { hiddenSections: hiddenSections });
             
@@ -3119,11 +3268,10 @@ window.app = {
             }
         },
         fullReset: async function() {
-            const confirmed = await customConfirm("Full Application Reset", "ARE YOU SURE? This will delete all data and cannot be undone.");
-            if (confirmed) {
-                db.delete('/'); 
-                location.reload();
-            }
+            // Desactivado por seguridad: las reglas de Firebase ya no permiten borrar
+            // toda la base de datos desde la app. Si de verdad se necesita, se hace
+            // desde la consola de Firebase.
+            showToast('error', 'Reinicio total desactivado por seguridad. Hazlo desde la consola de Firebase si es necesario.');
         },
         updateColor: function(variable, value) {
             // Update locally for immediate feedback
@@ -3133,7 +3281,7 @@ window.app = {
             app.logAction('Theme Update', `Primary color changed to ${value}.`);
         }
     },
- 
+
     reports: {
         currentReportData: null,
         
@@ -3141,12 +3289,12 @@ window.app = {
             // Este método puede usarse en el futuro si se necesita inicialización.
             console.log("Centro de Reportes Inicializado.");
         },
- 
+
         show: function(type) {
             const container = document.getElementById('report-generator-content');
             container.innerHTML = '<h2>Cargando...</h2>';
             document.getElementById('report-generator-modal').style.display = 'flex';
- 
+
             let content = '';
             switch(type) {
                 case 'members':
@@ -3182,7 +3330,7 @@ window.app = {
                 <div id="report-preview" class="report-preview-container"></div>
             `;
         },
- 
+
         getFinancesForm: function() {
             return `
                 <h2><i class="fas fa-cash-register"></i> Reporte Financiero</h2>
@@ -3217,7 +3365,7 @@ window.app = {
                 <div id="report-preview" class="report-preview-container"></div>
             `;
         },
- 
+
         getActivityForm: function() {
             return `
                 <h2><i class="fas fa-history"></i> Reporte de Actividad</h2>
@@ -3236,12 +3384,12 @@ window.app = {
                 <div id="report-preview" class="report-preview-container"></div>
             `;
         },
- 
+
         generate: function(type) {
             const preview = document.getElementById('report-preview');
             this.currentReportData = null; 
             let data, title, content;
- 
+
             switch(type) {
                 case 'members':
                     const memberType = document.getElementById('report-member-type').value;
@@ -3272,7 +3420,7 @@ window.app = {
                     content = this.renderTable(data.headers, data.rows);
                     break;
             }
- 
+
             this.currentReportData = { title, content, type, summary: data ? data.summary || {} : {}, rowCount: data ? data.rows.length : 0 };
             preview.innerHTML = `<h3 class="report-preview-title">${title}</h3>${content}`;
         },
@@ -3281,7 +3429,7 @@ window.app = {
             const headers = ["Código", "Nombre", "Teléfono", "Plan", "Registro", "Vencimiento", "Estado"];
             const today = new Date();
             let filteredMembers = [];
- 
+
             switch(memberType) {
                 case 'all': filteredMembers = members; break;
                 case 'active':
@@ -3297,26 +3445,26 @@ window.app = {
                     });
                     break;
             }
- 
+
             const rows = filteredMembers.map(m => {
                 const days = Math.ceil((new Date(m.expiryDate) - today) / (1000*60*60*24));
                 let status = days < 0 ? 'Vencido' : (days <= 5 ? 'Por Vencer' : 'Activo');
                 return [m.code, m.name, m.phone || 'N/A', PLAN_NAMES[m.plan] || m.plan || 'N/A', new Date(m.registeredAt).toLocaleDateString(), new Date(m.expiryDate).toLocaleDateString(), status];
             });
- 
+
             const activeCount = filteredMembers.filter(m => Math.ceil((new Date(m.expiryDate) - today)/(1000*60*60*24)) > 5).length;
             const expiringCount = filteredMembers.filter(m => { const d = Math.ceil((new Date(m.expiryDate) - today)/(1000*60*60*24)); return d >= 0 && d <= 5; }).length;
             const inactiveCount = filteredMembers.filter(m => (new Date(m.expiryDate) - today) < 0).length;
- 
+
             return { headers, rows, summary: { total: filteredMembers.length, active: activeCount, expiring: expiringCount, inactive: inactiveCount, type: memberType } };
         },
- 
+
         generateFinanceData: function(start, end) {
             const startDate = parseLocalDate(start);
             startDate.setHours(0, 0, 0, 0);
             const endDate = parseLocalDate(end);
             endDate.setHours(23, 59, 59, 999);
- 
+
             const filteredFinances = finances.filter(f => {
                 const fDate = new Date(f.date);
                 return fDate >= startDate && fDate <= endDate;
@@ -3325,7 +3473,7 @@ window.app = {
             let totalIncome = 0;
             let totalExpense = 0;
             const rows = [];
- 
+
             filteredFinances.forEach(f => {
                 const isExpense = String(f.type).toLowerCase() === 'gasto';
                 if(isExpense) totalExpense += f.amount;
@@ -3338,7 +3486,7 @@ window.app = {
                     (isExpense ? '-' : '+') + `$${f.amount.toLocaleString()}`
                 ]);
             });
- 
+
             return {
                 headers: ["Fecha/Hora", "Tipo", "Concepto", "Usuario", "Monto"],
                 rows: rows.sort((a,b) => new Date(b[0]) - new Date(a[0])), // Ordenar por fecha descendente
@@ -3349,7 +3497,7 @@ window.app = {
                 }
             };
         },
- 
+
         generateStoreData: function(storeType) {
             const headers = ["Producto", "Categoría", "Precio", "Stock Actual", "Valor en Inventario"];
             let filteredProducts = products;
@@ -3378,12 +3526,12 @@ window.app = {
                 const vDate = new Date(v.date);
                 return vDate >= startDate && vDate <= endDate;
             });
- 
+
             const uniqueMembers = new Set(filteredVisits.map(v => v.code));
             const rows = filteredVisits.map(v => [v.name, v.code, new Date(v.date).toLocaleString(), v.status === 'success' ? 'Exitosa' : 'Denegada']);
             return { headers, rows: rows.sort((a,b) => new Date(b[2]) - new Date(a[2])), summary: { totalVisits: filteredVisits.length, uniqueMembers: uniqueMembers.size, startDate: start, endDate: end } };
         },
- 
+
         renderTable: function(headers, rows) {
             if (rows.length === 0) return '<p class="report-empty">No hay datos para mostrar.</p>';
             let table = '<table class="report-table-compact"><thead><tr>';
@@ -3397,7 +3545,7 @@ window.app = {
             table += '</tbody></table>';
             return table;
         },
- 
+
         renderFinanceTable: function(data) {
             let content = this.renderTable(data.headers, data.rows);
             content += `
@@ -3409,17 +3557,17 @@ window.app = {
             `;
             return content;
         },
- 
+
         printCurrent: function() {
             if (!this.currentReportData) {
                 showToast('error', 'Primero genere un reporte.');
                 return;
             }
- 
+
             const rd = this.currentReportData;
             const sm = rd.summary || {};
             let kpisHTML = '';
- 
+
             // Build KPI cards based on report type
             if (rd.type === 'members') {
                 kpisHTML = '<div class="atlas-report-kpis">'
@@ -3448,13 +3596,13 @@ window.app = {
                     + '<div class="atlas-kpi"><span class="atlas-kpi-label">Socios Unicos</span><span class="atlas-kpi-value">' + (sm.uniqueMembers || 0) + '</span></div>'
                     + '</div>';
             }
- 
+
             // Convert screen table content to print-friendly table
             let printContent = rd.content;
             printContent = printContent.replace(/report-table-compact/g, 'atlas-report-table');
             printContent = printContent.replace(/report-summary-bar/g, 'atlas-report-summary');
             printContent = printContent.replace(/sum-item/g, 'atlas-summary-item');
- 
+
             const printHTML = '<div class="atlas-report">'
                 + '<header class="atlas-report-header">'
                 + '<div class="atlas-report-header-left">'
@@ -3470,10 +3618,16 @@ window.app = {
                 + '<span class="atlas-report-footer-note">' + (rd.rowCount || 0) + ' registros procesados.</span>'
                 + '<span>Atlas Gym - Sistema de Gestion</span>'
                 + '</footer></div>';
- 
+
             document.getElementById('printable-area').innerHTML = printHTML;
             window.print();
         }
     }
 };
- 
+
+// ===== ARRANQUE DE SESIÓN =====
+// Firebase recuerda la sesión en este navegador. Al abrir la app, si ya había
+// alguien dentro, entra directo; si no, se queda en la pantalla de login.
+onAuthStateChanged(auth, (fbUser) => {
+    if (fbUser) window.app.onSignedIn(fbUser);
+});

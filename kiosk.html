@@ -626,8 +626,9 @@
     </script>
 
     <script type="module">
-        import { database } from './firebase-config.js';
+        import { database, auth, toLoginEmail } from './firebase-config.js';
         import { ref, get, push, set, onValue } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-database.js";
+        import { signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-auth.js";
 
         const db = {
             get: async (key) => {
@@ -647,12 +648,63 @@
         let visitsCache = {};      // { id: visita }
         let isOnline = true;
 
-        onValue(ref(database, 'members'),
-            (snap) => { membersCache = snap.exists() ? snap.val() : {}; scheduleLive(); },
-            (err) => { console.error('members listener', err); });
-        onValue(ref(database, 'visits'),
-            (snap) => { visitsCache = snap.exists() ? snap.val() : {}; scheduleLive(); },
-            (err) => { console.error('visits listener', err); });
+        // ===== ACCESO DEL KIOSCO (Firebase Authentication) =====
+        // El kiosco entra UNA vez con su cuenta "kiosco" (la crea el admin en
+        // Administración > Personal, rol Kiosco). El navegador lo recuerda.
+        const KIOSK_ROLES = ['kiosk', 'admin', 'dev', 'staff'];
+        let listenersStarted = false;
+        function startListeners() {
+            if (listenersStarted) return;
+            listenersStarted = true;
+            onValue(ref(database, 'members'),
+                (snap) => { membersCache = snap.exists() ? snap.val() : {}; scheduleLive(); },
+                (err) => { console.error('members listener', err); });
+            onValue(ref(database, 'visits'),
+                (snap) => { visitsCache = snap.exists() ? snap.val() : {}; scheduleLive(); },
+                (err) => { console.error('visits listener', err); });
+        }
+        const gate = document.getElementById('kiosk-auth');
+        const gateMsg = document.getElementById('kiosk-auth-msg');
+        // Que los toques dentro del acceso no le den el foco al campo de código
+        gate.addEventListener('click', (e) => e.stopPropagation());
+        function showGate(text) {
+            gate.style.display = 'flex';
+            gateMsg.textContent = text || '';
+        }
+        onAuthStateChanged(auth, async (user) => {
+            if (!user) { showGate(''); return; }
+            try {
+                const snap = await get(ref(database, 'users/' + user.uid + '/role'));
+                const role = snap.exists() ? snap.val() : null;
+                if (!KIOSK_ROLES.includes(role)) {
+                    await signOut(auth);
+                    showGate('Esta cuenta no tiene permiso para el kiosco.');
+                    return;
+                }
+            } catch (e) {
+                await signOut(auth);
+                showGate('Esta cuenta no tiene permiso para el kiosco.');
+                return;
+            }
+            gate.style.display = 'none';
+            startListeners();
+            const ki = document.getElementById('k-input');
+            if (ki && !ki.hasAttribute('readonly')) ki.focus();
+        });
+        document.getElementById('kiosk-auth-form').addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const u = document.getElementById('kiosk-auth-user').value.trim();
+            const pw = document.getElementById('kiosk-auth-pass').value;
+            if (!u || !pw) return showGate('Escribe usuario y contraseña.');
+            gateMsg.textContent = 'Entrando...';
+            try {
+                await signInWithEmailAndPassword(auth, toLoginEmail(u), pw);
+                document.getElementById('kiosk-auth-pass').value = '';
+            } catch (e) {
+                showGate('Usuario o contraseña incorrectos.');
+            }
+        });
 
         // ===== INFORMACIÓN EN VIVO (kiosco normal) =====
         // El socio con la racha activa más larga (solo su primer nombre).
@@ -1040,5 +1092,16 @@
             if (se) { se.classList.remove('show', 'leader'); se.innerHTML = ''; }
         }
     </script>
+    <!-- Acceso del kiosco: aparece solo la primera vez (o si se cierra la sesión) -->
+    <div id="kiosk-auth" style="display:none; position:fixed; inset:0; z-index:99999; background:rgba(10,10,12,.96); align-items:center; justify-content:center; padding:20px;">
+        <form id="kiosk-auth-form" style="width:100%; max-width:340px; display:flex; flex-direction:column; gap:12px; color:#fff; font-family:inherit;">
+            <h2 style="margin:0; font-size:1.4rem;">Activar kiosco</h2>
+            <p style="margin:0; opacity:.75; font-size:.9rem;">Entra con la cuenta de kiosco. Solo se hace una vez en este equipo.</p>
+            <input id="kiosk-auth-user" type="text" placeholder="Usuario del kiosco" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding:12px; border-radius:8px; border:1px solid #444; background:#1b1b1e; color:#fff; font-size:1rem;">
+            <input id="kiosk-auth-pass" type="password" placeholder="Contraseña" style="padding:12px; border-radius:8px; border:1px solid #444; background:#1b1b1e; color:#fff; font-size:1rem;">
+            <button type="submit" style="padding:12px; border-radius:8px; border:0; background:#e11d48; color:#fff; font-weight:700; font-size:1rem; cursor:pointer;">Entrar</button>
+            <p id="kiosk-auth-msg" style="margin:0; min-height:1.2em; color:#fca5a5; font-size:.9rem;"></p>
+        </form>
+    </div>
 </body>
 </html>

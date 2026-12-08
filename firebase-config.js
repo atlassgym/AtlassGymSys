@@ -1,6 +1,7 @@
 // Import the functions you need from the SDKs you need
 import { initializeApp } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-app.js";
 import { getDatabase } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-database.js";
+import { getAuth } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-auth.js";
 
 // Your web app's Firebase configuration
 const firebaseConfig = {
@@ -16,5 +17,18 @@ const firebaseConfig = {
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
 const database = getDatabase(app);
+const auth = getAuth(app);
 
-export { app, database };
+// Dominio interno para las cuentas del personal: el empleado escribe solo su
+// usuario (ej. "laura") y la app entra como "laura@<este dominio>".
+// No se mandan correos a estas direcciones; solo sirven como identificador.
+const STAFF_EMAIL_DOMAIN = "atlas-gym-system-366b3.firebaseapp.com";
+
+// Convierte lo que se escribe en "Usuario" a un correo de Firebase.
+// Si ya trae @ (ej. el correo real del dueño), se usa tal cual.
+function toLoginEmail(user) {
+  const u = String(user || "").trim().toLowerCase();
+  return u.includes("@") ? u : u + "@" + STAFF_EMAIL_DOMAIN;
+}
+
+export { app, database, auth, firebaseConfig, STAFF_EMAIL_DOMAIN, toLoginEmail };

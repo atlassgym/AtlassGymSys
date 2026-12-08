@@ -43,7 +43,7 @@
                 <p>Entra con tu usuario del sistema.</p>
                 <label class="field">
                     <span>Usuario</span>
-                    <input type="text" id="login-user" placeholder="Usuario o ID" autocomplete="off" autocapitalize="off" spellcheck="false">
+                    <input type="text" id="login-user" placeholder="Usuario o correo" autocomplete="off" autocapitalize="off" spellcheck="false">
                 </label>
                 <label class="field">
                     <span>Contraseña</span>
@@ -504,12 +504,13 @@
                             <label class="field"><span>Nombre real</span><input type="text" id="emp-name" placeholder="Ej. Laura Méndez"></label>
                             <div class="form-grid">
                                 <label class="field"><span>Usuario</span><input type="text" id="emp-user" placeholder="Usuario para entrar" autocomplete="off"></label>
-                                <label class="field"><span>Contraseña</span><input type="password" id="emp-pass" placeholder="Contraseña" autocomplete="new-password"></label>
+                                <label class="field"><span>Contraseña</span><input type="password" id="emp-pass" placeholder="Mínimo 8 caracteres" autocomplete="new-password"></label>
                             </div>
                             <label class="field"><span>Rol</span>
                                 <select id="emp-role">
                                     <option value="staff">Staff</option>
                                     <option value="admin">Admin</option>
+                                    <option value="kiosk">Kiosco (solo registrar entradas)</option>
                                 </select>
                             </label>
                             <button class="btn" onclick="app.registerEmployee()"><i class="fas fa-user-plus"></i> Registrar cuenta</button>
@@ -1076,7 +1077,7 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     <script type="module" src="firebase-config.js"></script>
-    <script type="module" src="script.js?v=32"></script>
+    <script type="module" src="script.js?v=33"></script>
     <script>
         // Fecha y hora en la barra superior + menú "Más" (celular)
         (function () {
