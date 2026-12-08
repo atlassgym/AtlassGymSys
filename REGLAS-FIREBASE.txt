@@ -6,7 +6,7 @@
       ".read": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')",
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
-        ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev')",
+        ".write": "(auth != null && root.child('users').child(auth.uid).child('role').val() === 'dev') || (auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev')) && data.child('role').val() !== 'dev' && newData.child('role').val() !== 'dev'",
         "forceLogout": {
           ".write": "auth != null && auth.uid === $uid && newData.val() === false"
         }

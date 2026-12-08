@@ -331,6 +331,9 @@ async function confirmAdminPassword(title, message) {
     }
 }
 
+// Nombres de los roles en español
+const ROLE_LABELS = { admin: 'admin', dev: 'desarrollador', staff: 'staff', kiosk: 'kiosco' };
+
 // Roles válidos para el panel (el rol "kiosk" solo sirve para kiosk.html)
 const PANEL_ROLES = ['admin', 'dev', 'staff'];
 
@@ -437,7 +440,7 @@ window.app = {
         document.getElementById('login-screen').style.display = 'none';
         document.getElementById('app-container').removeAttribute('hidden');
         document.getElementById('user-display-name').innerText = user.name;
-        document.getElementById('user-display-role').innerText = user.role.toUpperCase();
+        document.getElementById('user-display-role').innerText = (ROLE_LABELS[user.role] || user.role).toUpperCase();
         const avatarEl = document.getElementById('user-avatar');
         if (avatarEl) avatarEl.innerText = String(user.name || 'U').trim().charAt(0).toUpperCase() || 'U';
 
@@ -3040,13 +3043,14 @@ window.app = {
 
     loadEmployees: function() {
         const tbody = document.getElementById('employee-table-body'); if(!tbody) return;
-        const roleName = { admin: 'admin', dev: 'dev', staff: 'staff', kiosk: 'kiosco' };
+        const roleName = ROLE_LABELS;
         tbody.innerHTML = users.map(u => {
             const legacy = isLegacyUser(u);
             const tag = legacy
                 ? '<span class="pill" title="Cuenta del sistema anterior. Ya no sirve para entrar: créala de nuevo y borra esta.">antigua</span>'
                 : `<span class="pill">${roleName[u.role] || u.role}</span>`;
-            const puedeBorrar = legacy || u.id !== currentUser.id; // no borrarse a sí mismo
+            // No borrarse a sí mismo. Una cuenta de Desarrollador solo la puede borrar otro Desarrollador.
+            const puedeBorrar = legacy || (u.id !== currentUser.id && (u.role !== 'dev' || currentUser.role === 'dev'));
             return `<tr><td class="t-strong">${u.name || '—'}</td><td class="t-muted">${u.username || ''} ${tag}</td><td class="t-right">${puedeBorrar ? `<button class="icon-action" onclick="app.delEmp('${u.id}')" title="Eliminar cuenta"><i class="fas fa-trash-can"></i></button>` : ''}</td></tr>`;
         }).join('') || '<tr><td colspan="3" class="table-empty">Aún no hay cuentas de personal.</td></tr>';
     },
@@ -3062,7 +3066,8 @@ window.app = {
         if (!name || !user || !pass) return showToast('error', 'Faltan datos');
         if (!/^[a-z0-9._-]{3,30}$/.test(user)) return showToast('error', 'Usuario: 3 a 30 letras o números, sin espacios ni acentos');
         if (pass.length < 8) return showToast('error', 'La contraseña debe tener al menos 8 caracteres');
-        if (!['staff', 'admin', 'kiosk'].includes(role)) return showToast('error', 'Rol inválido');
+        if (!['staff', 'admin', 'dev', 'kiosk'].includes(role)) return showToast('error', 'Rol inválido');
+        if (role === 'dev' && currentUser.role !== 'dev' && users.some(u => !isLegacyUser(u) && u.role === 'dev')) return showToast('error', 'Solo un Desarrollador puede crear otra cuenta de Desarrollador');
         if (users.some(u => !isLegacyUser(u) && u.username === user)) return showToast('error', 'Ese usuario ya existe');
 
         const secondary = getApps().find(a => a.name === 'altas') || initializeApp(firebaseConfig, 'altas');
@@ -3091,7 +3096,10 @@ window.app = {
         const userToDelete = users.find(u => u.id === id);
         if (!userToDelete) return;
         if (id === currentUser.id) return showToast('error', 'No puedes eliminar tu propia cuenta');
+        const esDev = !isLegacyUser(userToDelete) && userToDelete.role === 'dev';
+        if (esDev && currentUser.role !== 'dev') return showToast('error', 'Solo un Desarrollador puede borrar una cuenta de Desarrollador');
         const confirmed = await customConfirm("Eliminar Empleado", `¿Quitar el acceso de ${userToDelete.name || userToDelete.username}? Ya no podrá entrar al sistema.`);
+        if (confirmed && esDev && !(await confirmAdminPassword('Cuenta de Desarrollador', 'Escribe tu contraseña de Desarrollador para borrar esta cuenta.'))) return;
         if (confirmed) {
             await db.delete(`users/${id}`);
             this.logAction('Eliminación Empleado', `Se eliminó la cuenta ${userToDelete.name} (${userToDelete.username}).`);
