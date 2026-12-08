@@ -13,15 +13,15 @@
       }
     },
     "members": {
-      ".read": "(auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')) || (auth != null && root.child('users').child(auth.uid).child('role').val() === 'kiosk')",
+      ".read": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')",
       "$id": {
         ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff') && (newData.exists() || (auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev')))"
       }
     },
     "visits": {
-      ".read": "(auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')) || (auth != null && root.child('users').child(auth.uid).child('role').val() === 'kiosk')",
+      ".read": "auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')",
       "$id": {
-        ".write": "((auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')) || (auth != null && root.child('users').child(auth.uid).child('role').val() === 'kiosk')) && !data.exists() && newData.exists() || (auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev'))"
+        ".write": "(auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev' || root.child('users').child(auth.uid).child('role').val() === 'staff')) && !data.exists() && newData.exists() || (auth != null && (root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'dev'))"
       }
     },
     "products": {

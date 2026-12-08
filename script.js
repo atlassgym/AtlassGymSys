@@ -3066,8 +3066,7 @@ window.app = {
         if (!name || !user || !pass) return showToast('error', 'Faltan datos');
         if (!/^[a-z0-9._-]{3,30}$/.test(user)) return showToast('error', 'Usuario: 3 a 30 letras o números, sin espacios ni acentos');
         if (pass.length < 8) return showToast('error', 'La contraseña debe tener al menos 8 caracteres');
-        if (!['staff', 'admin', 'dev', 'kiosk'].includes(role)) return showToast('error', 'Rol inválido');
-        if (role === 'dev' && currentUser.role !== 'dev' && users.some(u => !isLegacyUser(u) && u.role === 'dev')) return showToast('error', 'Solo un Desarrollador puede crear otra cuenta de Desarrollador');
+        if (!['staff', 'admin'].includes(role)) return showToast('error', 'Rol inválido');
         if (users.some(u => !isLegacyUser(u) && u.username === user)) return showToast('error', 'Ese usuario ya existe');
 
         const secondary = getApps().find(a => a.name === 'altas') || initializeApp(firebaseConfig, 'altas');
