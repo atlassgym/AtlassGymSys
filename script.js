@@ -1,4 +1,4 @@
-import { database, auth, firebaseConfig, toLoginEmail } from './firebase-config.js?v=33';
+import { database, auth, firebaseConfig, toLoginEmail } from './firebase-config.js?v=34';
 import { ref, set, get, push, remove, update, onValue, onChildAdded, query, limitToLast } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-database.js";
 import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-app.js";
 import {
@@ -394,6 +394,8 @@ window.app = {
     // Si todavía no hay NINGÚN administrador nuevo (paso 1 de la migración),
     // ofrece convertir esta cuenta en el primer administrador.
     showNoProfile: async function(fbUser) {
+        // Los avisos deben verse ENCIMA de la pantalla de login
+        ['modal-confirm', 'modal-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.style.zIndex = '10001'; });
         let canBootstrap = false;
         try {
             const all = await db.get('users') || {};
