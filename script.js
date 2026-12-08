@@ -1,4 +1,4 @@
-import { database, auth, firebaseConfig, toLoginEmail } from './firebase-config.js';
+import { database, auth, firebaseConfig, toLoginEmail } from './firebase-config.js?v=33';
 import { ref, set, get, push, remove, update, onValue, onChildAdded, query, limitToLast } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-database.js";
 import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/9.6.1/firebase-app.js";
 import {
