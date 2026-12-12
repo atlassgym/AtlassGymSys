@@ -1154,6 +1154,11 @@ window.app = {
                         <td class="t-muted t-nowrap">${new Date(m.registeredAt).toLocaleDateString()}</td>
                         <td class="t-muted t-nowrap">${exp.toLocaleDateString()}</td>
                         <td>${badge}</td>
+                        <td class="t-right prog-cell">
+                            <button class="btn btn-sm btn-prog" onclick="event.stopPropagation(); app.openProgress('${m.id}')" title="Progreso de ${m.name}">
+                                <i class="fas fa-chart-line"></i> Progreso
+                            </button>
+                        </td>
                         <td class="t-right">
                             <button class="btn btn-outline btn-sm" onclick="event.stopPropagation(); app.openMemberDetail('${m.id}')">
                                 Ver ficha
@@ -1168,7 +1173,7 @@ window.app = {
         if (shownCount === 0) {
             tbody.innerHTML = `
                 <tr>
-                    <td colspan="6" class="table-empty">
+                    <td colspan="7" class="table-empty">
                         <i class="fas fa-user-slash"></i>
                         <strong>Sin socios</strong>
                         No se encontraron registros con este filtro o búsqueda.<br>
@@ -2172,6 +2177,7 @@ window.app = {
         if (confirmed) {
             const memberToPurge = trash.find(m => m.id === id);
             db.delete(`trash/${id}`);
+            this.progPurge([id]); // y su progreso
             
             this.logAction('Purga Socio', `Se eliminó permanentemente al socio ${memberToPurge.name} (${memberToPurge.code}).`);
             showToast('success', 'Socio eliminado permanentemente.');
@@ -2700,6 +2706,7 @@ window.app = {
         const updates = {};
         list.forEach(m => { updates[m.id] = null; });
         await db.update('members', updates); // una sola operación
+        this.progPurge(list.map(m => m.id)); // y su progreso
     },
 
     purgeOldInactive: async function() {
@@ -3633,6 +3640,595 @@ window.app = {
         }
     }
 };
+
+// =====================================================================
+// ===== PROGRESO DEL SOCIO (peso, medidas, rutina semanal, bitácora) =====
+// Datos en Firebase: progress/{idDelSocio}/
+//   profile   -> objetivo, peso meta, estatura, nivel, coach, cuidados
+//   checkins  -> registros de peso y medidas (uno por fecha)
+//   routine   -> cómo está acomodada su semana (lunes..domingo)
+//   log       -> bitácora: lo que entrenó, notas del coach, logros, cuidados
+// Solo se descarga el progreso del socio que se abre (no todo el gimnasio).
+// =====================================================================
+const PROG_DAYS = [
+    { k: 'mon', n: 'Lunes', s: 'Lun', dow: 1 },
+    { k: 'tue', n: 'Martes', s: 'Mar', dow: 2 },
+    { k: 'wed', n: 'Miércoles', s: 'Mié', dow: 3 },
+    { k: 'thu', n: 'Jueves', s: 'Jue', dow: 4 },
+    { k: 'fri', n: 'Viernes', s: 'Vie', dow: 5 },
+    { k: 'sat', n: 'Sábado', s: 'Sáb', dow: 6 },
+    { k: 'sun', n: 'Domingo', s: 'Dom', dow: 0 }
+];
+const PROG_LOG_TYPES = {
+    entreno: { label: 'Entrenamiento', icon: 'fa-dumbbell', tone: 'info' },
+    nota:    { label: 'Nota del coach', icon: 'fa-comment-dots', tone: 'violet' },
+    logro:   { label: 'Logro', icon: 'fa-trophy', tone: 'gold' },
+    cuidado: { label: 'Cuidado / lesión', icon: 'fa-kit-medical', tone: 'warn' }
+};
+const PROG_GOALS = ['Bajar de peso', 'Ganar músculo', 'Tonificar', 'Fuerza', 'Resistencia / cardio', 'Salud general', 'Rehabilitación', 'Otro'];
+const PROG_LEVELS = ['Principiante', 'Intermedio', 'Avanzado'];
+// dir: -1 = bajar es bueno, 0 = neutral
+const PROG_MEASURES = [
+    { k: 'fat',   n: '% Grasa', u: '%',  dir: -1 },
+    { k: 'waist', n: 'Cintura', u: 'cm', dir: -1 },
+    { k: 'hip',   n: 'Cadera',  u: 'cm', dir: -1 },
+    { k: 'chest', n: 'Pecho',   u: 'cm', dir: 0 },
+    { k: 'arm',   n: 'Brazo',   u: 'cm', dir: 0 },
+    { k: 'leg',   n: 'Pierna',  u: 'cm', dir: 0 }
+];
+const PROG_FOCUS = ['Pierna', 'Glúteo', 'Pecho', 'Espalda', 'Hombro', 'Brazo', 'Pecho y tríceps', 'Espalda y bíceps', 'Pierna y glúteo', 'Tren superior', 'Full body', 'Cardio', 'Abdomen / core', 'Funcional', 'Descanso'];
+const PROG_MONTHS = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+
+// Escapar texto escrito por el personal antes de ponerlo en pantalla
+function progEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function progNum(v) {
+    if (v === '' || v === null || v === undefined) return null;
+    const n = Number(String(v).replace(',', '.'));
+    return isFinite(n) ? Math.round(n * 10) / 10 : null;
+}
+function progFmt(n) { return (Math.round(n * 10) / 10).toLocaleString('es-MX', { maximumFractionDigits: 1 }); }
+function progDayKey(offset) { const d = new Date(); d.setDate(d.getDate() + (offset || 0)); return localDateKey(d); }
+function progNice(key) {
+    if (!key) return '—';
+    const d = parseLocalDate(key);
+    const s = d.toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short' });
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
+function progAgo(key) {
+    const t = parseLocalDate(progDayKey(0)), d = parseLocalDate(key);
+    const n = Math.round((t - d) / 86400000);
+    if (n === 0) return 'Hoy';
+    if (n === 1) return 'Ayer';
+    if (n === -1) return 'Mañana';
+    if (n < 0) return 'En ' + (-n) + ' días';
+    if (n < 7) return 'Hace ' + n + ' días';
+    if (n < 30) { const w = Math.round(n / 7); return 'Hace ' + w + ' semana' + (w === 1 ? '' : 's'); }
+    if (n < 365) { const mo = Math.round(n / 30); return 'Hace ' + mo + ' mes' + (mo === 1 ? '' : 'es'); }
+    const y = Math.round(n / 365); return 'Hace ' + y + ' año' + (y === 1 ? '' : 's');
+}
+// Flecha de cambio. good: 1 si subir es bueno, -1 si bajar es bueno, 0 neutral
+function progDelta(diff, unit, good) {
+    if (diff === null || diff === undefined || isNaN(diff)) return '';
+    if (Math.abs(diff) < 0.05) return `<span class="prog-delta same"><i class="fas fa-equals"></i> igual</span>`;
+    const up = diff > 0;
+    let cls = 'neutral';
+    if (good !== 0) cls = ((up && good > 0) || (!up && good < 0)) ? 'good' : 'bad';
+    return `<span class="prog-delta ${cls}"><i class="fas fa-arrow-${up ? 'up' : 'down'}"></i> ${up ? '+' : '−'}${progFmt(Math.abs(diff))} ${unit}</span>`;
+}
+
+let progState = { memberId: null, data: null, tab: 'resumen', unsub: null, logFilter: 'all', editProfile: false, dirty: false, logDate: null, logType: 'entreno' };
+
+Object.assign(window.app, {
+    openProgress: function(id) {
+        const m = members.find(x => String(x.id) === String(id));
+        if (!m) return showToast('error', 'Socio no encontrado, la lista se está actualizando.');
+        if (progState.unsub) { try { progState.unsub(); } catch (_) {} }
+        progState = { memberId: String(id), data: null, tab: 'resumen', unsub: null, logFilter: 'all', editProfile: false, dirty: false, logDate: progDayKey(0), logType: 'entreno' };
+        const modal = document.getElementById('modal-progress');
+        modal.style.display = 'flex';
+        modal.scrollTop = 0;
+        this.renderProgress();
+        progState.unsub = onValue(ref(database, 'progress/' + id), (snap) => {
+            if (progState.memberId !== String(id)) return;
+            progState.data = snap.exists() ? snap.val() : {};
+            if (!progState.dirty) this.renderProgress();
+        }, (err) => {
+            console.warn('progress', err);
+            progState.data = {};
+            const body = document.getElementById('prog-body');
+            if (body) body.innerHTML = `<div class="prog-empty"><i class="fas fa-lock"></i><strong>No se pudo abrir el progreso</strong>Faltan las reglas nuevas de Firebase (sección <b>progress</b>). Pide al administrador que las pegue.</div>`;
+        });
+    },
+
+    openProgressFromDetail: function() {
+        const id = selectedMemberId;
+        this.closeModal('modal-member-detail');
+        this.openProgress(id);
+    },
+
+    closeProgress: function() {
+        if (progState.unsub) { try { progState.unsub(); } catch (_) {} }
+        progState.unsub = null;
+        progState.memberId = null;
+        this.closeModal('modal-progress');
+    },
+
+    progTab: function(tab) {
+        progState.tab = tab;
+        progState.dirty = false;
+        progState.editProfile = false;
+        this.renderProgress();
+        const body = document.getElementById('prog-body');
+        if (body && window.innerWidth < 720) {
+            const tabs = document.getElementById('prog-tabs');
+            if (tabs) tabs.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        }
+    },
+    progDirty: function() { progState.dirty = true; },
+
+    // ---------- Dibujo general ----------
+    renderProgress: function() {
+        const m = members.find(x => String(x.id) === String(progState.memberId));
+        const head = document.getElementById('prog-head');
+        const body = document.getElementById('prog-body');
+        if (!m || !head || !body) return;
+
+        const keys = visits.filter(v => String(v.code) === String(m.code)).map(v => localDateKey(v.date));
+        const st = computeStreak(keys);
+        const days = Math.ceil((new Date(m.expiryDate) - new Date()) / 86400000);
+        const pill = days < 0 ? '<span class="pill pill-dot pill-danger">Vencido</span>'
+            : days <= 5 ? `<span class="pill pill-dot pill-warn">Vence en ${days} d</span>`
+            : '<span class="pill pill-dot pill-ok">Activo</span>';
+        head.innerHTML = `
+            <div class="prog-head-main">
+                <span class="modal-kicker">Progreso del socio</span>
+                <h2>${progEsc(m.name)}</h2>
+                <div class="prog-head-meta">
+                    <span class="t-code">#${progEsc(m.code)}</span> ${pill}
+                    <span><i class="fas fa-medal"></i> ${tenureText(m.registeredAt)}</span>
+                    <span><i class="fas fa-fire-flame-curved" style="color:var(--flame)"></i> Racha ${st.current} d</span>
+                </div>
+            </div>
+            <button class="btn btn-outline btn-sm prog-ficha-btn" onclick="app.closeProgress(); app.openMemberDetail('${progEsc(m.id)}')"><i class="fas fa-id-card"></i> Ficha</button>`;
+
+        document.querySelectorAll('#prog-tabs [data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === progState.tab));
+
+        if (progState.data === null) {
+            body.innerHTML = `<div class="prog-empty"><i class="fas fa-spinner fa-spin"></i>Cargando progreso…</div>`;
+            return;
+        }
+        const d = progState.data || {};
+        if (progState.tab === 'medidas') body.innerHTML = this.progViewBody(m, d);
+        else if (progState.tab === 'semana') body.innerHTML = this.progViewWeek(m, d);
+        else if (progState.tab === 'bitacora') body.innerHTML = this.progViewLog(m, d);
+        else body.innerHTML = this.progViewSummary(m, d);
+    },
+
+    progCheckins: function(d) {
+        return Object.entries(d.checkins || {}).map(([id, c]) => ({ id, ...c }))
+            .sort((a, b) => (a.date === b.date ? (a.at || 0) - (b.at || 0) : (a.date < b.date ? -1 : 1)));
+    },
+    progLogs: function(d) {
+        return Object.entries(d.log || {}).map(([id, c]) => ({ id, ...c }))
+            .sort((a, b) => (a.date === b.date ? (b.at || 0) - (a.at || 0) : (a.date < b.date ? 1 : -1)));
+    },
+    progGoodDir: function(profile) {
+        const g = (profile && profile.goal) || '';
+        if (g === 'Bajar de peso') return -1;
+        if (g === 'Ganar músculo') return 1;
+        return 0;
+    },
+    progCanDelete: function(e) {
+        if (!currentUser) return false;
+        if (currentUser.role === 'admin' || currentUser.role === 'dev') return true;
+        const uid = auth.currentUser && auth.currentUser.uid;
+        return !!(uid && e.uid === uid && e.at && (Date.now() - e.at) < 86400000);
+    },
+
+    // ---------- RESUMEN ----------
+    progViewSummary: function(m, d) {
+        const p = d.profile || {};
+        const ws = this.progCheckins(d).filter(c => typeof c.weight === 'number');
+        const first = ws[0], last = ws[ws.length - 1];
+        const good = this.progGoodDir(p);
+        const logs = this.progLogs(d);
+        const routine = d.routine || {};
+
+        // Tarjetas de números
+        let kpis = '';
+        if (first) {
+            const diff = last.weight - first.weight;
+            const h = progNum(p.height);
+            const imc = h ? last.weight / Math.pow(h / 100, 2) : null;
+            let metaTxt = '';
+            if (progNum(p.goalWeight)) {
+                const falta = progNum(p.goalWeight) - last.weight;
+                metaTxt = Math.abs(falta) < 0.05 ? '¡Meta alcanzada!' : `Faltan ${progFmt(Math.abs(falta))} kg`;
+            }
+            kpis = `
+            <div class="prog-kpis">
+                <div class="prog-kpi"><span class="kicker">Peso de entrada</span><b>${progFmt(first.weight)}<small> kg</small></b><span class="prog-kpi-sub">${progNice(first.date)}</span></div>
+                <div class="prog-kpi"><span class="kicker">Peso actual</span><b>${progFmt(last.weight)}<small> kg</small></b><span class="prog-kpi-sub">${progAgo(last.date)}</span></div>
+                <div class="prog-kpi"><span class="kicker">Cambio total</span><b class="${ws.length > 1 && Math.abs(diff) >= 0.05 && good !== 0 ? (((diff > 0) === (good > 0)) ? 't-pos' : 't-neg') : ''}">${ws.length > 1 ? (diff > 0 ? '+' : diff < 0 ? '−' : '') + progFmt(Math.abs(diff)) : '0'}<small> kg</small></b><span class="prog-kpi-sub">${ws.length > 1 ? (Math.abs(diff) < 0.05 ? 'Sin cambio' : (diff < 0 ? 'Bajó' : 'Subió') + ' desde que entró') : 'Falta un 2º registro'}</span></div>
+                <div class="prog-kpi"><span class="kicker">${progNum(p.goalWeight) ? 'Meta' : 'IMC'}</span><b>${progNum(p.goalWeight) ? progFmt(progNum(p.goalWeight)) + '<small> kg</small>' : (imc ? progFmt(imc) : '—')}</b><span class="prog-kpi-sub">${progNum(p.goalWeight) ? metaTxt : (imc ? 'Índice de masa corporal' : 'Agrega estatura')}</span></div>
+            </div>
+            ${this.progChart(ws, progNum(p.goalWeight))}`;
+        } else {
+            kpis = `<div class="prog-empty compact"><i class="fas fa-weight-scale"></i><strong>Aún no tiene peso registrado</strong>Registra su peso de entrada para empezar a ver su avance.<br><button class="btn btn-sm" onclick="app.progTab('medidas')"><i class="fas fa-plus"></i> Registrar peso de entrada</button></div>`;
+        }
+
+        // Ayer y hoy
+        const yKey = progDayKey(-1), tKey = progDayKey(0);
+        const yDay = PROG_DAYS.find(x => x.dow === parseLocalDate(yKey).getDay());
+        const tDay = PROG_DAYS.find(x => x.dow === parseLocalDate(tKey).getDay());
+        const vAyer = visits.filter(v => String(v.code) === String(m.code) && localDateKey(v.date) === yKey).sort((a, b) => new Date(a.date) - new Date(b.date));
+        const lAyer = logs.filter(l => l.date === yKey && l.type === 'entreno');
+        const rY = routine[yDay.k] || {}, rT = routine[tDay.k] || {};
+        const ayer = `
+            <div class="prog-card">
+                <h4><i class="fas fa-clock-rotate-left"></i> Ayer <small>${progNice(yKey)}</small></h4>
+                <p class="prog-line">${vAyer.length ? `<span class="prog-dot ok"></span> Vino al gym a las ${new Date(vAyer[0].date).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}` : '<span class="prog-dot off"></span> No registró entrada'}</p>
+                ${rY.focus ? `<p class="prog-line t-muted">Le tocaba: <b>${progEsc(rY.focus)}</b></p>` : ''}
+                ${lAyer.length ? lAyer.map(l => `<p class="prog-quote">${progEsc(l.text)}<small>— ${progEsc(l.by || '')}</small></p>`).join('')
+                    : `<button class="btn btn-outline btn-sm" onclick="app.progQuickLog(-1)"><i class="fas fa-pen"></i> Anotar lo que hizo ayer</button>`}
+            </div>`;
+        const hoy = `
+            <div class="prog-card">
+                <h4><i class="fas fa-calendar-day"></i> Hoy le toca <small>${tDay.n}</small></h4>
+                ${rT.focus || rT.detail ? `<p class="prog-focus">${progEsc(rT.focus || 'Entrenamiento')}</p>${rT.detail ? `<p class="prog-detail">${progEsc(rT.detail)}</p>` : ''}`
+                    : `<p class="prog-line t-muted">Su semana aún no está acomodada.</p><button class="btn btn-outline btn-sm" onclick="app.progTab('semana')"><i class="fas fa-calendar-week"></i> Armar su semana</button>`}
+            </div>`;
+
+        const lastNote = logs.find(l => l.type === 'nota');
+        const nota = `
+            <div class="prog-card">
+                <h4><i class="fas fa-comment-dots"></i> Última nota del coach</h4>
+                ${lastNote ? `<p class="prog-quote">${progEsc(lastNote.text)}<small>— ${progEsc(lastNote.by || '')} · ${progAgo(lastNote.date)}</small></p>`
+                    : '<p class="prog-line t-muted">Sin notas todavía.</p>'}
+                <button class="btn btn-outline btn-sm" onclick="app.progQuickLog(0, 'nota')"><i class="fas fa-plus"></i> Nueva nota</button>
+            </div>`;
+
+        return `
+            ${kpis}
+            <div class="prog-grid-2">${ayer}${hoy}</div>
+            <h3 class="prog-sec-title">Esta semana</h3>
+            ${this.progWeekStrip(m, routine)}
+            <div class="prog-grid-2">${this.progProfileCard(p)}${nota}</div>`;
+    },
+
+    // Tira de 7 días: rutina + si vino
+    progWeekStrip: function(m, routine) {
+        const today = parseLocalDate(progDayKey(0));
+        const monday = new Date(today); monday.setDate(today.getDate() - ((today.getDay() + 6) % 7));
+        const came = new Set(visits.filter(v => String(v.code) === String(m.code)).map(v => localDateKey(v.date)));
+        let html = '<div class="prog-week">';
+        PROG_DAYS.forEach((day, i) => {
+            const dt = new Date(monday); dt.setDate(monday.getDate() + i);
+            const key = localDateKey(dt);
+            const r = routine[day.k] || {};
+            const isToday = key === progDayKey(0);
+            const future = dt > today;
+            const rest = /descanso/i.test(r.focus || '');
+            let mark = '<span class="prog-wk-mark none" title="No vino">–</span>', state = '<span class="prog-wk-state none">No vino</span>';
+            if (came.has(key)) { mark = '<span class="prog-wk-mark ok" title="Vino"><i class="fas fa-check"></i></span>'; state = '<span class="prog-wk-state ok">Vino</span>'; }
+            else if (future || isToday) { mark = '<span class="prog-wk-mark wait" title="Pendiente"></span>'; state = `<span class="prog-wk-state">${isToday ? 'Hoy' : 'Pendiente'}</span>`; }
+            html += `<div class="prog-wk-day${isToday ? ' today' : ''}${rest ? ' rest' : ''}">
+                <span class="prog-wk-name"><span class="wk-s">${day.s}</span><span class="wk-n">${day.n}</span> <small>${dt.getDate()}</small></span>
+                ${mark}
+                <span class="prog-wk-focus">${progEsc(r.focus || '—')}</span>
+                ${state}
+            </div>`;
+        });
+        return html + '</div>';
+    },
+
+    progProfileCard: function(p) {
+        if (progState.editProfile) {
+            const opt = (list, val) => '<option value="">— Elegir —</option>' + list.map(o => `<option ${o === val ? 'selected' : ''}>${o}</option>`).join('');
+            return `
+            <div class="prog-card" oninput="app.progDirty()">
+                <h4><i class="fas fa-bullseye"></i> Objetivo y datos</h4>
+                <div class="form-grid">
+                    <label class="field"><span>Objetivo</span><select id="pp-goal">${opt(PROG_GOALS, p.goal)}</select></label>
+                    <label class="field"><span>Nivel</span><select id="pp-level">${opt(PROG_LEVELS, p.level)}</select></label>
+                    <label class="field"><span>Peso meta (kg)</span><input id="pp-goalWeight" type="number" inputmode="decimal" step="0.1" min="20" max="400" value="${progEsc(p.goalWeight || '')}"></label>
+                    <label class="field"><span>Estatura (cm)</span><input id="pp-height" type="number" inputmode="decimal" step="1" min="80" max="250" value="${progEsc(p.height || '')}"></label>
+                    <label class="field span-2"><span>Coach a cargo</span><input id="pp-coach" type="text" maxlength="60" value="${progEsc(p.coach || '')}" placeholder="Nombre del coach"></label>
+                    <label class="field span-2"><span>Cuidados, lesiones o condiciones</span><textarea id="pp-notes" rows="3" maxlength="500" placeholder="Ej. rodilla derecha operada, presión alta…">${progEsc(p.notes || '')}</textarea></label>
+                </div>
+                <div class="prog-form-actions">
+                    <button class="btn btn-outline btn-sm" onclick="app.progEditProfile(false)">Cancelar</button>
+                    <button class="btn btn-sm" onclick="app.progSaveProfile()"><i class="fas fa-floppy-disk"></i> Guardar</button>
+                </div>
+            </div>`;
+        }
+        const row = (k, v) => `<div class="prog-kv"><span>${k}</span><b>${v ? progEsc(v) : '<span class="t-muted">—</span>'}</b></div>`;
+        return `
+            <div class="prog-card">
+                <h4><i class="fas fa-bullseye"></i> Objetivo y datos
+                    <button class="icon-action prog-h-btn" onclick="app.progEditProfile(true)" title="Editar"><i class="fas fa-pen"></i></button></h4>
+                ${row('Objetivo', p.goal)}${row('Nivel', p.level)}
+                ${row('Peso meta', p.goalWeight ? p.goalWeight + ' kg' : '')}${row('Estatura', p.height ? p.height + ' cm' : '')}
+                ${row('Coach', p.coach)}
+                ${p.notes ? `<p class="prog-care"><i class="fas fa-kit-medical"></i> ${progEsc(p.notes)}</p>` : ''}
+                ${p.updatedBy ? `<p class="prog-updated">Actualizado por ${progEsc(p.updatedBy)} · ${progAgo(localDateKey(p.updatedAt || Date.now()))}</p>` : ''}
+            </div>`;
+    },
+    progEditProfile: function(on) { progState.editProfile = !!on; progState.dirty = false; this.renderProgress(); },
+    progSaveProfile: async function() {
+        const val = id => (document.getElementById(id) || {}).value || '';
+        const gw = progNum(val('pp-goalWeight')), h = progNum(val('pp-height'));
+        if (gw !== null && (gw < 20 || gw > 400)) return showToast('error', 'Peso meta fuera de rango.');
+        if (h !== null && (h < 80 || h > 250)) return showToast('error', 'Estatura en centímetros (ej. 170).');
+        const data = {
+            goal: val('pp-goal'), level: val('pp-level'), coach: val('pp-coach').trim().slice(0, 60),
+            notes: val('pp-notes').trim().slice(0, 500), goalWeight: gw === null ? '' : gw, height: h === null ? '' : h,
+            updatedAt: Date.now(), updatedBy: currentUser.name || currentUser.username
+        };
+        try {
+            await db.set(`progress/${progState.memberId}/profile`, data);
+            progState.editProfile = false; progState.dirty = false;
+            showToast('success', 'Objetivo guardado');
+            this.renderProgress();
+        } catch (e) { console.warn(e); showToast('error', 'No se pudo guardar (revisa las reglas de Firebase).'); }
+    },
+
+    // Gráfica de peso (SVG propio, sin librerías)
+    progChart: function(ws, goal) {
+        if (ws.length < 2) return '';
+        const narrow = window.innerWidth < 600;
+        const W = narrow ? 360 : 640, H = narrow ? 180 : 190, padL = 34, padR = 10, padT = 16, padB = 26;
+        const vals = ws.map(c => c.weight).concat(goal ? [goal] : []);
+        let min = Math.min(...vals), max = Math.max(...vals);
+        if (max - min < 2) { min -= 1; max += 1; }
+        const span = max - min; min -= span * 0.12; max += span * 0.12;
+        const t0 = parseLocalDate(ws[0].date).getTime(), t1 = parseLocalDate(ws[ws.length - 1].date).getTime();
+        const x = (c, i) => t1 === t0 ? padL + (W - padL - padR) * (i / (ws.length - 1)) : padL + (W - padL - padR) * ((parseLocalDate(c.date).getTime() - t0) / (t1 - t0));
+        const y = v => padT + (H - padT - padB) * (1 - (v - min) / (max - min));
+        const pts = ws.map((c, i) => [x(c, i), y(c.weight)]);
+        const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+        const area = line + ` L ${pts[pts.length - 1][0].toFixed(1)} ${H - padB} L ${pts[0][0].toFixed(1)} ${H - padB} Z`;
+        const grid = [max - (max - min) * 0.12, (max + min) / 2, min + (max - min) * 0.12].map(v =>
+            `<line x1="${padL}" x2="${W - padR}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" class="pc-grid"/><text x="${padL - 6}" y="${(y(v) + 4).toFixed(1)}" class="pc-ylab">${Math.round(v)}</text>`).join('');
+        const goalLine = goal ? `<line x1="${padL}" x2="${W - padR}" y1="${y(goal).toFixed(1)}" y2="${y(goal).toFixed(1)}" class="pc-goal"/><text x="${W - padR}" y="${(y(goal) - 5).toFixed(1)}" class="pc-goallab">Meta ${progFmt(goal)}</text>` : '';
+        const dots = pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${i === pts.length - 1 ? 5 : 3.5}" class="pc-dot${i === pts.length - 1 ? ' last' : ''}"><title>${progNice(ws[i].date)}: ${progFmt(ws[i].weight)} kg</title></circle>`).join('');
+        return `
+            <div class="prog-chart">
+                <div class="prog-chart-head"><span class="kicker">Peso en el tiempo</span><span class="t-muted">${ws.length} registros</span></div>
+                <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Gráfica de peso">
+                    ${grid}${goalLine}
+                    <path d="${area}" class="pc-area"/><path d="${line}" class="pc-line"/>${dots}
+                    <text x="${padL}" y="${H - 6}" class="pc-xlab">${progNice(ws[0].date)}</text>
+                    <text x="${W - padR}" y="${H - 6}" class="pc-xlab end">${progNice(ws[ws.length - 1].date)}</text>
+                </svg>
+            </div>`;
+    },
+
+    // ---------- PESO Y MEDIDAS ----------
+    progViewBody: function(m, d) {
+        const list = this.progCheckins(d);
+        const good = this.progGoodDir(d.profile);
+        const isFirst = !list.some(c => typeof c.weight === 'number');
+        const form = `
+            <div class="prog-card prog-form" oninput="app.progDirty()">
+                <h4><i class="fas fa-weight-scale"></i> ${isFirst ? 'Peso de entrada' : 'Nuevo registro'}</h4>
+                <div class="form-grid">
+                    <label class="field"><span>Fecha</span><input id="pc-date" type="date" value="${progDayKey(0)}" max="${progDayKey(0)}"></label>
+                    <label class="field"><span>Peso (kg)</span><input id="pc-weight" type="number" inputmode="decimal" step="0.1" min="20" max="400" placeholder="Ej. 72.5"></label>
+                </div>
+                <details class="prog-more">
+                    <summary><i class="fas fa-ruler"></i> Medidas (opcional)</summary>
+                    <div class="form-grid cols-3">
+                        ${PROG_MEASURES.map(x => `<label class="field"><span>${x.n} (${x.u})</span><input id="pc-${x.k}" type="number" inputmode="decimal" step="0.1" min="0" max="300"></label>`).join('')}
+                    </div>
+                </details>
+                <label class="field"><span>Nota (opcional)</span><input id="pc-note" type="text" maxlength="300" placeholder="Ej. en ayunas, después de vacaciones…"></label>
+                <div class="prog-form-actions"><button class="btn" onclick="app.progSaveCheckin()"><i class="fas fa-floppy-disk"></i> Guardar registro</button></div>
+            </div>`;
+
+        if (!list.length) return form + `<div class="prog-empty compact"><i class="fas fa-chart-line"></i>Aquí aparecerá cada registro con flechas de si subió o bajó.</div>`;
+
+        // Más reciente primero, comparado contra el registro anterior
+        const firstW = list.find(c => typeof c.weight === 'number');
+        const firstWId = firstW ? firstW.id : null;
+        const rows = list.map((c, i) => {
+            const prev = list.slice(0, i).reverse();
+            const prevW = prev.find(x => typeof x.weight === 'number');
+            const chips = PROG_MEASURES.filter(x => typeof c[x.k] === 'number').map(x => {
+                const pm = prev.find(p => typeof p[x.k] === 'number');
+                return `<span class="prog-chip">${x.n} <b>${progFmt(c[x.k])} ${x.u}</b> ${pm ? progDelta(c[x.k] - pm[x.k], x.u, x.dir) : ''}</span>`;
+            }).join('');
+            return `
+            <div class="prog-entry">
+                <div class="prog-entry-top">
+                    <div><b>${progNice(c.date)}</b> <span class="t-muted">· ${progAgo(c.date)}</span>${c.id === firstWId ? ' <span class="pill pill-info">Entrada</span>' : ''}</div>
+                    ${this.progCanDelete(c) ? `<button class="icon-action" onclick="app.progDelete('checkins','${c.id}')" title="Borrar registro"><i class="fas fa-trash-can"></i></button>` : ''}
+                </div>
+                ${typeof c.weight === 'number' ? `<div class="prog-entry-weight">${progFmt(c.weight)} <small>kg</small> ${prevW ? progDelta(c.weight - prevW.weight, 'kg', good) : ''}</div>` : ''}
+                ${chips ? `<div class="prog-chips">${chips}</div>` : ''}
+                ${c.note ? `<p class="prog-entry-note">${progEsc(c.note)}</p>` : ''}
+                <span class="prog-by">Registró ${progEsc(c.by || '')}</span>
+            </div>`;
+        }).reverse().join('');
+
+        return form + `<h3 class="prog-sec-title">Historial de registros</h3><div class="prog-list">${rows}</div>`;
+    },
+
+    progSaveCheckin: async function() {
+        const val = id => (document.getElementById(id) || {}).value || '';
+        const date = val('pc-date');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return showToast('error', 'Elige una fecha.');
+        if (date > progDayKey(0)) return showToast('error', 'La fecha no puede ser futura.');
+        const rec = { date, at: Date.now(), by: currentUser.name || currentUser.username, uid: auth.currentUser.uid };
+        const w = progNum(val('pc-weight'));
+        if (w !== null) {
+            if (w < 20 || w > 400) return showToast('error', 'El peso debe estar en kilos (20 a 400).');
+            rec.weight = w;
+        }
+        let hasMeasure = false;
+        for (const x of PROG_MEASURES) {
+            const n = progNum(val('pc-' + x.k));
+            if (n !== null) {
+                if (n <= 0 || n > 300) return showToast('error', `${x.n}: valor fuera de rango.`);
+                rec[x.k] = n; hasMeasure = true;
+            }
+        }
+        const note = val('pc-note').trim().slice(0, 300);
+        if (note) rec.note = note;
+        if (w === null && !hasMeasure) return showToast('error', 'Escribe el peso o al menos una medida.');
+        try {
+            await db.add(`progress/${progState.memberId}/checkins`, rec);
+            progState.dirty = false;
+            showToast('success', 'Registro guardado');
+            this.renderProgress();
+        } catch (e) { console.warn(e); showToast('error', 'No se pudo guardar (revisa las reglas de Firebase).'); }
+    },
+
+    // ---------- SEMANA ----------
+    progViewWeek: function(m, d) {
+        const r = d.routine || {};
+        const todayDow = new Date().getDay();
+        const cards = PROG_DAYS.map(day => {
+            const x = r[day.k] || {};
+            return `
+            <div class="prog-day${day.dow === todayDow ? ' today' : ''}">
+                <div class="prog-day-head"><b>${day.n}</b>${day.dow === todayDow ? '<span class="pill pill-info">Hoy</span>' : ''}</div>
+                <input id="pr-${day.k}-focus" type="text" list="prog-focus-list" maxlength="60" placeholder="Enfoque (ej. Pierna, Descanso)" value="${progEsc(x.focus || '')}">
+                <textarea id="pr-${day.k}-detail" rows="3" maxlength="800" placeholder="Ejercicios, series, cardio…">${progEsc(x.detail || '')}</textarea>
+            </div>`;
+        }).join('');
+        return `
+            <div class="prog-week-intro">
+                <p class="t-muted">Acomoda qué entrena cada día. Escribe <b>Descanso</b> en los días libres.</p>
+                ${r.updatedBy ? `<span class="prog-updated">Última actualización: ${progEsc(r.updatedBy)} · ${progAgo(localDateKey(r.updatedAt || Date.now()))}</span>` : ''}
+            </div>
+            <datalist id="prog-focus-list">${PROG_FOCUS.map(f => `<option value="${f}">`).join('')}</datalist>
+            <div class="prog-days" oninput="app.progDirty()">${cards}</div>
+            <div class="prog-sticky-save"><button class="btn btn-block" onclick="app.progSaveRoutine()"><i class="fas fa-floppy-disk"></i> Guardar semana</button></div>
+            <h3 class="prog-sec-title">Asistencia de esta semana</h3>
+            ${this.progWeekStrip(m, r)}`;
+    },
+    progSaveRoutine: async function() {
+        const data = { updatedAt: Date.now(), updatedBy: currentUser.name || currentUser.username };
+        PROG_DAYS.forEach(day => {
+            const f = ((document.getElementById(`pr-${day.k}-focus`) || {}).value || '').trim().slice(0, 60);
+            const t = ((document.getElementById(`pr-${day.k}-detail`) || {}).value || '').trim().slice(0, 800);
+            if (f || t) data[day.k] = { focus: f, detail: t };
+        });
+        try {
+            await db.set(`progress/${progState.memberId}/routine`, data);
+            progState.dirty = false;
+            showToast('success', 'Semana guardada');
+            this.renderProgress();
+        } catch (e) { console.warn(e); showToast('error', 'No se pudo guardar (revisa las reglas de Firebase).'); }
+    },
+
+    // ---------- BITÁCORA ----------
+    progQuickLog: function(offset, type) {
+        progState.tab = 'bitacora';
+        progState.logDate = progDayKey(offset || 0);
+        progState.logType = type || 'entreno';
+        progState.dirty = false;
+        this.renderProgress();
+        setTimeout(() => { const t = document.getElementById('pl-text'); if (t) t.focus(); }, 60);
+    },
+    progLogType: function(t) {
+        progState.logType = t;
+        document.querySelectorAll('#pl-types [data-type]').forEach(b => b.classList.toggle('active', b.dataset.type === t));
+    },
+    progLogDay: function(offset) {
+        const el = document.getElementById('pl-date');
+        if (el) el.value = progDayKey(offset);
+    },
+    progLogFilter: function(f) { progState.logFilter = f; progState.dirty = false; this.renderProgress(); },
+
+    progViewLog: function(m, d) {
+        const logs = this.progLogs(d);
+        const f = progState.logFilter;
+        const shown = f === 'all' ? logs : logs.filter(l => l.type === f);
+        const form = `
+            <div class="prog-card prog-form" oninput="app.progDirty()">
+                <h4><i class="fas fa-book-open"></i> Nueva anotación</h4>
+                <div class="chips" id="pl-types">
+                    ${Object.entries(PROG_LOG_TYPES).map(([k, t]) => `<button type="button" class="chip${progState.logType === k ? ' active' : ''}" data-type="${k}" onclick="app.progLogType('${k}')"><i class="fas ${t.icon}"></i> ${t.label}</button>`).join('')}
+                </div>
+                <div class="prog-date-row">
+                    <label class="field"><span>Fecha</span><input id="pl-date" type="date" value="${progState.logDate || progDayKey(0)}" max="${progDayKey(0)}"></label>
+                    <button type="button" class="btn btn-outline btn-sm" onclick="app.progLogDay(0)">Hoy</button>
+                    <button type="button" class="btn btn-outline btn-sm" onclick="app.progLogDay(-1)">Ayer</button>
+                </div>
+                <label class="field"><span>¿Qué hizo / qué notaste?</span><textarea id="pl-text" rows="3" maxlength="1500" placeholder="Ej. Sentadilla 4x10 con 40 kg, subió 5 kg vs la semana pasada. Buena técnica."></textarea></label>
+                <div class="prog-form-actions"><button class="btn" onclick="app.progSaveLog()"><i class="fas fa-floppy-disk"></i> Guardar</button></div>
+            </div>`;
+
+        const filters = `
+            <div class="chips prog-filters">
+                ${[['all', 'Todo'], ['entreno', 'Entrenos'], ['nota', 'Notas'], ['logro', 'Logros'], ['cuidado', 'Cuidados']].map(([k, n]) =>
+                    `<button class="chip${f === k ? ' active' : ''}" onclick="app.progLogFilter('${k}')">${n}${k === 'all' ? ` · ${logs.length}` : ''}</button>`).join('')}
+            </div>`;
+
+        let timeline = '';
+        if (!shown.length) {
+            timeline = `<div class="prog-empty compact"><i class="fas fa-book-open"></i>${logs.length ? 'Nada con este filtro.' : 'Aquí se irá guardando día a día lo que entrena y las notas del coach.'}</div>`;
+        } else {
+            let lastMonth = '';
+            shown.forEach(l => {
+                const dt = parseLocalDate(l.date);
+                const mk = PROG_MONTHS[dt.getMonth()] + ' ' + dt.getFullYear();
+                if (mk !== lastMonth) { timeline += `<div class="prog-month">${mk}</div>`; lastMonth = mk; }
+                const t = PROG_LOG_TYPES[l.type] || PROG_LOG_TYPES.nota;
+                timeline += `
+                <div class="prog-log tone-${t.tone}">
+                    <span class="prog-log-ic"><i class="fas ${t.icon}"></i></span>
+                    <div class="prog-log-body">
+                        <div class="prog-entry-top">
+                            <div><b>${progNice(l.date)}</b> <span class="t-muted">· ${progAgo(l.date)} · ${t.label}</span></div>
+                            ${this.progCanDelete(l) ? `<button class="icon-action" onclick="app.progDelete('log','${l.id}')" title="Borrar"><i class="fas fa-trash-can"></i></button>` : ''}
+                        </div>
+                        <p>${progEsc(l.text)}</p>
+                        <span class="prog-by">${progEsc(l.by || '')}</span>
+                    </div>
+                </div>`;
+            });
+        }
+        return form + `<h3 class="prog-sec-title">Historial</h3>` + filters + `<div class="prog-timeline">${timeline}</div>`;
+    },
+
+    progSaveLog: async function() {
+        const date = (document.getElementById('pl-date') || {}).value || '';
+        const text = ((document.getElementById('pl-text') || {}).value || '').trim().slice(0, 1500);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return showToast('error', 'Elige una fecha.');
+        if (date > progDayKey(0)) return showToast('error', 'La fecha no puede ser futura.');
+        if (!text) return showToast('error', 'Escribe la anotación.');
+        const type = PROG_LOG_TYPES[progState.logType] ? progState.logType : 'nota';
+        try {
+            await db.add(`progress/${progState.memberId}/log`, { date, type, text, at: Date.now(), by: currentUser.name || currentUser.username, uid: auth.currentUser.uid });
+            progState.dirty = false;
+            progState.logDate = progDayKey(0);
+            showToast('success', 'Anotación guardada');
+            this.renderProgress();
+        } catch (e) { console.warn(e); showToast('error', 'No se pudo guardar (revisa las reglas de Firebase).'); }
+    },
+
+    progDelete: async function(kind, entryId) {
+        const ok = await customConfirm('Borrar', '¿Seguro que quieres borrar este registro? No se puede deshacer.');
+        if (!ok) return;
+        try {
+            await db.delete(`progress/${progState.memberId}/${kind}/${entryId}`);
+            showToast('success', 'Borrado');
+        } catch (e) { console.warn(e); showToast('error', 'Solo puedes borrar lo que tú anotaste en las últimas 24 h.'); }
+    },
+
+    // Borra el progreso de socios eliminados para siempre (no deja basura)
+    progPurge: function(ids) {
+        if (!ids || !ids.length) return;
+        const updates = {};
+        ids.forEach(id => { updates[id] = null; });
+        db.update('progress', updates).catch(e => console.warn('progress purge', e));
+    }
+});
 
 // ===== ARRANQUE DE SESIÓN =====
 // Firebase recuerda la sesión en este navegador. Al abrir la app, si ya había

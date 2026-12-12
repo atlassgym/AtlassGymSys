@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.47.0/tabler-icons.min.css">
-    <link rel="stylesheet" href="style.css?v=39">
+    <link rel="stylesheet" href="style.css?v=40">
     <link rel="manifest" href="manifest.json">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -227,7 +227,7 @@
                 <div class="table-container">
                     <table>
                         <thead>
-                            <tr><th>Código</th><th>Nombre</th><th>Registro</th><th>Vencimiento</th><th>Estado</th><th class="t-right">Ficha</th></tr>
+                            <tr><th>Código</th><th>Nombre</th><th>Registro</th><th>Vencimiento</th><th>Estado</th><th class="t-right">Progreso</th><th class="t-right">Ficha</th></tr>
                         </thead>
                         <tbody id="members-table-body"></tbody>
                     </table>
@@ -804,6 +804,7 @@
             <div class="md-actions">
                 <button class="btn btn-outline admin-only" onclick="app.saveMemberEdit()"><i class="fas fa-floppy-disk"></i> Guardar datos</button>
                 <button class="btn btn-outline" onclick="app.showMemberCard()"><i class="fas fa-id-card"></i> Ver tarjeta</button>
+                <button class="btn btn-prog" onclick="app.openProgressFromDetail()"><i class="fas fa-chart-line"></i> Progreso</button>
                 <button class="btn" onclick="app.openRenewModal()"><i class="fas fa-rotate"></i> Renovar</button>
             </div>
 
@@ -819,6 +820,21 @@
                 <button class="btn btn-danger-ghost admin-only" onclick="app.deleteMember()"><i class="fas fa-trash-can"></i> Eliminar socio</button>
                 <button class="btn btn-outline" onclick="app.closeModal('modal-member-detail')">Cerrar</button>
             </footer>
+        </div>
+    </div>
+
+    <!-- Progreso del socio (peso, medidas, semana, bitácora del coach) -->
+    <div id="modal-progress" class="modal">
+        <div class="modal-content w-xl prog-modal">
+            <button class="modal-x floating" onclick="app.closeProgress()" aria-label="Cerrar"><i class="fas fa-xmark"></i></button>
+            <header id="prog-head" class="prog-head"></header>
+            <nav id="prog-tabs" class="prog-tabs" role="tablist">
+                <button data-tab="resumen" onclick="app.progTab('resumen')"><i class="fas fa-gauge-high"></i> Resumen</button>
+                <button data-tab="medidas" onclick="app.progTab('medidas')"><i class="fas fa-weight-scale"></i> <span>Peso<span class="prog-tab-long"> y medidas</span></span></button>
+                <button data-tab="semana" onclick="app.progTab('semana')"><i class="fas fa-calendar-week"></i> Semana</button>
+                <button data-tab="bitacora" onclick="app.progTab('bitacora')"><i class="fas fa-book-open"></i> Bitácora</button>
+            </nav>
+            <div id="prog-body" class="prog-body"></div>
         </div>
     </div>
 
@@ -1076,7 +1092,7 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     <script type="module" src="firebase-config.js?v=34"></script>
-    <script type="module" src="script.js?v=37"></script>
+    <script type="module" src="script.js?v=38"></script>
     <script>
         // Fecha y hora en la barra superior + menú "Más" (celular)
         (function () {
